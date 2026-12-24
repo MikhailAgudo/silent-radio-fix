@@ -11,7 +11,7 @@ constexpr double dt = 2.0;
 
 static RepairInput In(Verdict a_verdict, bool a_active, bool a_running, bool a_tuned = true)
 {
-	return { .verdict = a_verdict, .tuned = a_tuned, .active = a_active, .actionRunning = a_running, .mayBegin = true, .mayStop = true };
+	return { .verdict = a_verdict, .tuned = a_tuned, .targetActive = a_active, .playing = a_active && a_running, .mayBegin = true, .mayStop = true, .mayStart = true };
 }
 
 static bool Is(const RepairOutput& a_out, A a_action, E a_event) { return a_out.action == a_action && a_out.event == a_event; }
@@ -37,6 +37,26 @@ int main()
 		Repair r;
 		CHECK(Is(r.Update(In(Verdict::kSilent, false, false), dt), A::kStart, E::kBegan));
 		CHECK(Is(r.Update(playing, dt), A::kNone, E::kWorked));
+	}
+	{  // a broadcast that may have ended on purpose is not started
+		auto ended = In(Verdict::kSilent, false, false); ended.mayStart = false; Repair r; bool quiet = true;
+		for (int i = 0; i < 1000; ++i) quiet &= Is(r.Update(ended, dt), A::kNone, E::kNone);
+		CHECK(quiet);
+	}
+	{  // but one that an earlier attempt stopped is
+		auto ended = In(Verdict::kSilent, false, false); ended.mayStart = false; Repair r;
+		r.Update(stuck, dt);
+		CHECK(r.Update(stopped, dt).action == A::kStart); CHECK(r.IsUnfinished());
+		while (r.IsBusy()) r.Update(stopped, dt);
+		int n = 0; while (r.Update(ended, dt).action != A::kStart && n < 1000) ++n;
+		CHECK(n < 60);
+		r.Update(playing, dt); CHECK(!r.IsUnfinished());
+	}
+	{  // the station moves on to its next scene by itself: do not start the old one on top of it
+		auto next = stopped; next.successor = true; Repair r; r.Update(stuck, dt);
+		CHECK(Is(r.Update(next, dt), A::kNone, E::kNone));
+		next.playing = true;
+		CHECK(Is(r.Update(next, dt), A::kNone, E::kWorked));
 	}
 	{  // healthy, off, idle, waiting, racing, frozen or untuned stations are never touched
 		for (const auto v : { Verdict::kOff, Verdict::kAlive, Verdict::kGap, Verdict::kIdle, Verdict::kFrozen, Verdict::kRacing }) {

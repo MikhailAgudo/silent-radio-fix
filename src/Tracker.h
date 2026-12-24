@@ -81,6 +81,40 @@ namespace SilentRadioFix
 		return groups;
 	}
 
+	struct FrequencyGroup
+	{
+		std::optional<float>     frequency;
+		std::vector<std::size_t> members;
+	};
+
+	// Splits the scenes of one quest into stations. Scenes without a frequency belong to the only
+	// station there is; with several stations there is no telling which, so they stay on their own.
+	[[nodiscard]] inline std::vector<FrequencyGroup> SplitByFrequency(const std::vector<std::optional<float>>& a_frequencies)
+	{
+		std::vector<FrequencyGroup> groups;
+		std::vector<std::size_t>    unknown;
+		for (std::size_t i = 0; i < a_frequencies.size(); ++i) {
+			if (!a_frequencies[i]) {
+				unknown.push_back(i);
+				continue;
+			}
+			const auto match = std::ranges::find_if(groups, [&](const auto& a_group) { return SameFrequency(*a_group.frequency, *a_frequencies[i]); });
+			if (match != groups.end())
+				match->members.push_back(i);
+			else
+				groups.push_back({ a_frequencies[i], { i } });
+		}
+		if (unknown.empty())
+			return groups;
+		if (groups.size() == 1) {
+			groups.front().members.insert(groups.front().members.end(), unknown.begin(), unknown.end());
+			std::ranges::sort(groups.front().members);
+		} else {
+			groups.push_back({ std::nullopt, std::move(unknown) });
+		}
+		return groups;
+	}
+
 	struct SceneState
 	{
 		std::uint32_t id{ 0 };
@@ -88,6 +122,7 @@ namespace SilentRadioFix
 		std::uint32_t phase{ 0 };
 		bool          beginsWithQuest{ false };
 		bool          actionRunning{ false };
+		bool          radio{ true };  // broadcast by the radio, as opposed to ordinary dialogue in the same quest
 	};
 
 	class Station
@@ -159,18 +194,29 @@ namespace SilentRadioFix
 			return verdict = unchangedFor >= a_limits.frozenAfter ? Verdict::kFrozen : Verdict::kAlive;
 		}
 
-		// Which scene a future "fix" build would start: the last one heard, else the one
-		// that starts with the quest, else the first one found.
+		// Which scene to restart. While something is active, that is the stuck scene itself. Otherwise
+		// it is the one that starts with the quest, which is what brings Diamond City Radio back,
+		// else the last one heard, else the first one found. Only radio scenes are ever chosen.
 		[[nodiscard]] std::optional<std::uint32_t> RestartCandidate(const std::vector<SceneState>& a_scenes) const
 		{
-			if (lastActive)
-				return lastActive;
-			for (const auto& scene : a_scenes)
-				if (scene.beginsWithQuest)
-					return scene.id;
-			if (!a_scenes.empty())
-				return a_scenes.front().id;
-			return std::nullopt;
+			std::optional<std::uint32_t> active, begins, last, first;
+			bool                         anyActive = false;
+			for (const auto& scene : a_scenes) {
+				anyActive = anyActive || scene.active;
+				if (!scene.radio)
+					continue;
+				if (scene.active)
+					active = scene.id;
+				if (scene.beginsWithQuest && !begins)
+					begins = scene.id;
+				if (scene.id == lastActive)
+					last = scene.id;
+				if (!first)
+					first = scene.id;
+			}
+			if (anyActive)
+				return active;
+			return begins ? begins : last ? last : first;
 		}
 
 		[[nodiscard]] bool    WasHeard() const noexcept { return lastActive.has_value(); }

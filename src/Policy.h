@@ -33,7 +33,7 @@ namespace SilentRadioFix
 		kWorked,
 		kFailed,
 		kGaveUp,       // that was the last attempt
-		kRefused,      // stopping this scene would also stop its quest
+		kRefused,      // stopping this scene would also stop its quest; never touched
 		kQuestStopped  // the quest went off during the repair; never touched again
 	};
 
@@ -41,10 +41,12 @@ namespace SilentRadioFix
 	{
 		Verdict verdict{ Verdict::kOff };
 		bool    tuned{ false };
-		bool    active{ false };         // a scene of the station is active
-		bool    actionRunning{ false };  // and an action is running in it
-		bool    mayBegin{ false };       // no other station is being repaired
-		bool    mayStop{ false };        // no active scene stops its quest when it ends
+		bool    targetActive{ false };  // the scene being repaired is active
+		bool    successor{ false };     // a scene that was not active when the repair began is active now
+		bool    playing{ false };       // an action is running in any active scene of the station
+		bool    mayBegin{ false };      // there is a scene to restart, and nothing else is in the way
+		bool    mayStop{ false };       // the scene does not stop its quest when it ends
+		bool    mayStart{ false };      // the station is meant to go on forever, so silence is a fault
 	};
 
 	struct RepairOutput
@@ -70,16 +72,20 @@ namespace SilentRadioFix
 				return Finish(RepairEvent::kQuestStopped);
 			}
 
-			// Once stopped, a scene is always started again, even if the player has tuned away.
-			if (step == Step::kStopping && !a_in.active) {
-				Enter(Step::kStarting);
-				return { RepairAction::kStart, RepairEvent::kNone };
+			// Nobody hears an untuned station, so there "active" is all that can be asked for.
+			const bool started = step == Step::kStarting && (a_in.targetActive || a_in.successor);
+			if (a_in.playing || (started && !a_in.tuned)) {
+				worked = true;
+				unfinished = false;
+				return Finish(RepairEvent::kWorked);
 			}
 
-			// Nobody hears an untuned station, so there "active" is all that can be asked for.
-			if (a_in.active && (a_in.actionRunning || (step == Step::kStarting && !a_in.tuned))) {
-				worked = true;
-				return Finish(RepairEvent::kWorked);
+			// Once stopped, a scene is always started again, even if the player has tuned away.
+			// The exception is a station that moved on to another scene by itself.
+			if (step == Step::kStopping && !a_in.targetActive) {
+				unfinished = true;
+				Enter(Step::kStarting);
+				return { a_in.successor ? RepairAction::kNone : RepairAction::kStart, RepairEvent::kNone };
 			}
 
 			if (inStep >= (step == Step::kStopping ? a_rules.stopTimeout : a_rules.startTimeout))
@@ -88,6 +94,7 @@ namespace SilentRadioFix
 		}
 
 		[[nodiscard]] bool        IsBusy() const noexcept { return step != Step::kNone; }
+		[[nodiscard]] bool        IsUnfinished() const noexcept { return unfinished; }
 		[[nodiscard]] std::size_t Attempts() const noexcept { return attempts; }
 
 	private:
@@ -106,12 +113,14 @@ namespace SilentRadioFix
 			}
 
 			// Only what the player is listening to is repaired; other stations stall without being broken.
-			const bool broken = a_in.tuned && (a_in.verdict == Verdict::kStuck || a_in.verdict == Verdict::kSilent);
+			// A silent station may have finished on purpose, unless an earlier attempt is what stopped it.
+			const bool silent = a_in.verdict == Verdict::kSilent && (a_in.mayStart || unfinished);
+			const bool broken = a_in.tuned && (a_in.verdict == Verdict::kStuck || silent);
 			if (!broken || !a_in.mayBegin || leaveAlone || attempts >= a_rules.maxAttempts)
 				return {};
 			if (attempts > 0 && sinceAttempt < (attempts == 1 ? a_rules.secondWait : a_rules.laterWait))
 				return {};
-			if (a_in.active && !a_in.mayStop) {
+			if (a_in.targetActive && !a_in.mayStop) {
 				leaveAlone = true;
 				return { RepairAction::kNone, RepairEvent::kRefused };
 			}
@@ -119,8 +128,8 @@ namespace SilentRadioFix
 			++attempts;
 			worked = false;
 			sinceAttempt = 0.0;
-			Enter(a_in.active ? Step::kStopping : Step::kStarting);
-			return { a_in.active ? RepairAction::kStop : RepairAction::kStart, RepairEvent::kBegan };
+			Enter(a_in.targetActive ? Step::kStopping : Step::kStarting);
+			return { a_in.targetActive ? RepairAction::kStop : RepairAction::kStart, RepairEvent::kBegan };
 		}
 
 		void Enter(Step a_step) noexcept
@@ -141,5 +150,6 @@ namespace SilentRadioFix
 		double      inStep{ 0.0 };
 		bool        worked{ false };
 		bool        leaveAlone{ false };
+		bool        unfinished{ false };  // a repair stopped the scene and it has not played since
 	};
 }

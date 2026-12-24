@@ -17,7 +17,8 @@ namespace SilentRadioFix
 	{
 		bool                     fix{ true };
 		std::size_t              maxAttempts{ 3 };
-		std::vector<std::string> only{ "RadioInstituteQuest", "AtomicRadioQuest" };
+		std::vector<std::string> ignore;
+		std::vector<std::string> alwaysOn{ "RadioInstituteQuest", "RadioDiamondCity", "DLC04RadioQuest", "AtomicRadioQuest" };
 		std::vector<std::string> problems;  // lines that were not understood, for the log
 	};
 
@@ -33,6 +34,18 @@ namespace SilentRadioFix
 	[[nodiscard]] inline bool SameText(std::string_view a_left, std::string_view a_right) noexcept
 	{
 		return std::ranges::equal(a_left, a_right, [](unsigned char a_l, unsigned char a_r) { return std::tolower(a_l) == std::tolower(a_r); });
+	}
+
+	[[nodiscard]] inline std::vector<std::string> SplitNames(std::string_view a_value)
+	{
+		std::vector<std::string> names;
+		for (std::size_t from = 0; from <= a_value.size();) {
+			const auto comma = std::min(a_value.find(',', from), a_value.size());
+			if (const auto name = Trim(a_value.substr(from, comma - from)); !name.empty())
+				names.emplace_back(name);
+			from = comma + 1;
+		}
+		return names;
 	}
 
 	[[nodiscard]] inline Settings ReadSettings(std::istream& a_file)
@@ -63,14 +76,10 @@ namespace SilentRadioFix
 					result.maxAttempts = number;
 				else
 					result.problems.emplace_back(line);
-			} else if (SameText(key, "Only")) {
-				result.only.clear();
-				for (std::size_t from = 0; from <= value.size();) {
-					const auto comma = std::min(value.find(',', from), value.size());
-					if (const auto name = Trim(value.substr(from, comma - from)); !name.empty())
-						result.only.emplace_back(name);
-					from = comma + 1;
-				}
+			} else if (SameText(key, "Ignore")) {
+				result.ignore = SplitNames(value);
+			} else if (SameText(key, "AlwaysOn")) {
+				result.alwaysOn = SplitNames(value);
 			} else {
 				result.problems.emplace_back(line);
 			}
@@ -78,8 +87,13 @@ namespace SilentRadioFix
 		return result;
 	}
 
+	[[nodiscard]] inline bool Lists(const std::vector<std::string>& a_names, std::string_view a_questName) noexcept
+	{
+		return std::ranges::any_of(a_names, [&](const auto& a_name) { return SameText(a_name, a_questName); });
+	}
+
 	[[nodiscard]] inline bool MayRepair(const Settings& a_settings, std::string_view a_questName) noexcept
 	{
-		return a_settings.fix && std::ranges::any_of(a_settings.only, [&](const auto& a_name) { return SameText(a_name, a_questName); });
+		return a_settings.fix && !Lists(a_settings.ignore, a_questName);
 	}
 }

@@ -24,11 +24,12 @@ int main()
 		CHECK(s.Update(true, false, Scenes{ { 1, false, 0, true }, { 2, true, 0, false } }, dt) == Verdict::kAlive);
 		CHECK(s.QuietFor() == 0.0);
 	}
-	{  // dies mid-session: silent at 60s, restart candidate is the last scene heard
+	{  // dies mid-session: silent at 60s, restart candidate is the scene that starts with the quest
 		Station s; const Scenes dead{ { 1, false, 0, true }, { 2, false, 0, false } };
 		s.Update(true, false, Scenes{ { 1, false, 0, true }, { 2, true, 3, false } }, dt);
 		int n = 0; while (s.Update(true, false, dead, dt) != Verdict::kSilent) ++n;
-		CHECK(n == 29); CHECK(s.WasHeard()); CHECK(s.RestartCandidate(dead) == 2u);
+		CHECK(n == 29); CHECK(s.WasHeard()); CHECK(s.RestartCandidate(dead) == 1u);
+		CHECK(s.RestartCandidate(Scenes{ { 1 }, { 2 } }) == 2u);  // no such scene: the last one heard
 	}
 	{  // never heard and not tuned to: may be waiting for the story, so only idle
 		Station s; const Scenes dead{ { 5, false, 0, false } };
@@ -104,6 +105,24 @@ int main()
 		CHECK(s.GetVerdict() == Verdict::kSilent);
 		CHECK(s.Update(false, false, Scenes{ { 1 } }, dt) == Verdict::kOff);
 		CHECK(s.Update(true, true, Scenes{ { 1 } }, dt) == Verdict::kGap);
+	}
+	{  // while something is active, only that scene is restarted, and never ordinary dialogue
+		Station s; const Scenes stuck{ { 1, false, 0, true }, { 2, true, 5, false } };
+		s.Update(true, true, stuck, dt);
+		CHECK(s.RestartCandidate(stuck) == 2u);
+		CHECK(!s.RestartCandidate(Scenes{ { 1, false, 0, true }, { 3, true, 0, false, false, false } }));
+		CHECK(s.RestartCandidate(Scenes{ { 3, false, 0, true, false, false }, { 4 } }) == 4u);
+	}
+	{  // splitting a quest into stations
+		using Members = std::vector<std::size_t>;
+		CHECK(SplitByFrequency({}).empty());
+		const auto one = SplitByFrequency({ std::nullopt, 98.0f, 98.0f, std::nullopt });
+		CHECK(one.size() == 1 && one[0].frequency == 98.0f && (one[0].members == Members{ 0, 1, 2, 3 }));
+		const auto several = SplitByFrequency({ 86.0f, 87.0f, std::nullopt, 86.0f });
+		CHECK(several.size() == 3 && (several[0].members == Members{ 0, 3 }) && (several[1].members == Members{ 1 }));
+		CHECK(several.size() == 3 && !several[2].frequency && (several[2].members == Members{ 2 }));
+		const auto none = SplitByFrequency({ std::nullopt, std::nullopt });
+		CHECK(none.size() == 1 && !none[0].frequency && (none[0].members == Members{ 0, 1 }));
 	}
 	{  // shared frequencies: grouped by station, unknown ones never match each other
 		using Groups = std::vector<std::vector<std::size_t>>;
