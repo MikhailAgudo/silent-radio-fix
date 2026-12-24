@@ -1,0 +1,145 @@
+#pragma once
+
+// Pure decision logic. No game types in here, so it can be tested without Fallout 4.
+
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+namespace Watchdog
+{
+	struct Limits
+	{
+		double      quietGrace = 60.0;          // seconds of "nothing playing" before a station counts as silent
+		double      frozenAfter = 45.0 * 60.0;  // seconds on one track before it looks stuck (radio shows can be long)
+		double      raceWindow = 60.0;          // seconds looked at when checking for track-skipping
+		std::size_t raceChanges = 20;           // changes inside that window that count as racing
+	};
+
+	enum class Verdict
+	{
+		kOff,     // owning quest is not running: silent on purpose, leave alone
+		kAlive,   // a broadcast scene is active and moving normally
+		kGap,     // nothing active, but only briefly
+		kSilent,  // quest running, nothing active for longer than the grace period
+		kFrozen,  // active, but has not moved on for a very long time
+		kRacing   // active, but skipping through tracks far too fast
+	};
+
+	[[nodiscard]] constexpr std::string_view ToString(Verdict a_verdict) noexcept
+	{
+		switch (a_verdict) {
+			case Verdict::kOff:
+				return "OFF";
+			case Verdict::kAlive:
+				return "ALIVE";
+			case Verdict::kGap:
+				return "GAP";
+			case Verdict::kSilent:
+				return "SILENT";
+			case Verdict::kFrozen:
+				return "FROZEN?";
+			case Verdict::kRacing:
+				return "RACING?";
+		}
+		return "?";
+	}
+
+	struct SceneState
+	{
+		std::uint32_t id{ 0 };
+		bool          active{ false };
+		std::uint32_t phase{ 0 };
+		bool          beginsWithQuest{ false };
+	};
+
+	class Station
+	{
+	public:
+		Verdict Update(bool a_questRunning, const std::vector<SceneState>& a_scenes, double a_dt, const Limits& a_limits = {})
+		{
+			clock += a_dt;
+
+			if (!a_questRunning) {
+				ResetTimers();
+				signature.clear();
+				return verdict = Verdict::kOff;
+			}
+
+			std::vector<std::uint64_t> now;
+			for (const auto& scene : a_scenes) {
+				if (scene.active) {
+					now.push_back((static_cast<std::uint64_t>(scene.id) << 32) | scene.phase);
+					lastActive = scene.id;
+				}
+			}
+			std::ranges::sort(now);
+
+			if (now.empty()) {
+				signature.clear();
+				changes.clear();
+				unchangedFor = 0.0;
+				quietFor += a_dt;
+				return verdict = quietFor >= a_limits.quietGrace ? Verdict::kSilent : Verdict::kGap;
+			}
+
+			quietFor = 0.0;
+			if (now != signature) {
+				if (!signature.empty())
+					changes.push_back(clock);
+				signature = std::move(now);
+				unchangedFor = 0.0;
+			} else {
+				unchangedFor += a_dt;
+			}
+
+			while (!changes.empty() && clock - changes.front() > a_limits.raceWindow)
+				changes.pop_front();
+
+			// Once racing, stay racing until it clearly calms down, so the log does not flicker.
+			const auto raceLimit = verdict == Verdict::kRacing ? a_limits.raceChanges / 2 : a_limits.raceChanges;
+			if (changes.size() >= raceLimit)
+				return verdict = Verdict::kRacing;
+
+			return verdict = unchangedFor >= a_limits.frozenAfter ? Verdict::kFrozen : Verdict::kAlive;
+		}
+
+		// Which scene a future "fix" build would start: the last one heard, else the one
+		// that starts with the quest, else the first one found.
+		[[nodiscard]] std::optional<std::uint32_t> RestartCandidate(const std::vector<SceneState>& a_scenes) const
+		{
+			if (lastActive)
+				return lastActive;
+			for (const auto& scene : a_scenes)
+				if (scene.beginsWithQuest)
+					return scene.id;
+			if (!a_scenes.empty())
+				return a_scenes.front().id;
+			return std::nullopt;
+		}
+
+		[[nodiscard]] bool    WasHeard() const noexcept { return lastActive.has_value(); }
+		[[nodiscard]] double  QuietFor() const noexcept { return quietFor; }
+		[[nodiscard]] double  UnchangedFor() const noexcept { return unchangedFor; }
+		[[nodiscard]] Verdict GetVerdict() const noexcept { return verdict; }
+
+	private:
+		void ResetTimers()
+		{
+			quietFor = 0.0;
+			unchangedFor = 0.0;
+			changes.clear();
+		}
+
+		Verdict                      verdict{ Verdict::kOff };
+		double                       clock{ 0.0 };
+		double                       quietFor{ 0.0 };
+		double                       unchangedFor{ 0.0 };
+		std::deque<double>           changes;
+		std::vector<std::uint64_t>   signature;
+		std::optional<std::uint32_t> lastActive;
+	};
+}

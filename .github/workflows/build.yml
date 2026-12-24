@@ -1,0 +1,57 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  # The exact library version this plugin was written against.
+  COMMONLIB_COMMIT: e69da603a6a8aaad3f4427d785b9a456e95b70c4
+  XSE_FO4_MODS_PATH: ${{ github.workspace }}/dist
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Get the plugin source
+        uses: actions/checkout@v6
+
+      - name: Get CommonLibF4
+        shell: bash
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/Dear-Modding-FO4/commonlibf4 lib/commonlibf4
+          git -C lib/commonlibf4 checkout "$COMMONLIB_COMMIT"
+          git -C lib/commonlibf4 submodule update --init --recursive
+
+      - name: Install xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Configure
+        run: xmake config -y --arch=x64 --mode=releasedbg
+
+      - name: Build
+        run: xmake build -y -v RadioWatchdog
+
+      - name: Collect the mod files
+        shell: bash
+        run: |
+          dll="$(find build -name RadioWatchdog.dll | head -n 1)"
+          if [ -z "$dll" ]; then
+            echo "::error::The build finished but RadioWatchdog.dll was not found"
+            exit 1
+          fi
+          mkdir -p package/F4SE/Plugins
+          cp "$dll" package/F4SE/Plugins/
+          pdb="${dll%.dll}.pdb"
+          if [ -f "$pdb" ]; then cp "$pdb" package/F4SE/Plugins/; fi
+
+      - name: Upload the mod
+        uses: actions/upload-artifact@v6
+        with:
+          name: RadioWatchdog
+          path: package
+          if-no-files-found: error
