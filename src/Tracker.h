@@ -16,6 +16,7 @@ namespace SilentRadioFix
 	struct Limits
 	{
 		double      quietGrace = 60.0;          // seconds of "nothing playing" before a station counts as silent
+		double      stuckAfter = 15.0;          // seconds a tuned station may sit still with no action running
 		double      frozenAfter = 45.0 * 60.0;  // seconds on one track before it looks stuck (radio shows can be long)
 		double      raceWindow = 60.0;          // seconds looked at when checking for track-skipping
 		std::size_t raceChanges = 20;           // changes inside that window that count as racing
@@ -26,7 +27,9 @@ namespace SilentRadioFix
 		kOff,     // owning quest is not running: silent on purpose, leave alone
 		kAlive,   // a broadcast scene is active and moving normally
 		kGap,     // nothing active, but only briefly
-		kSilent,  // quest running, nothing active for longer than the grace period
+		kIdle,    // nothing active, and neither heard since the load nor tuned to: may be waiting for its cue
+		kSilent,  // nothing active for longer than the grace period, on a station that was heard or is tuned to
+		kStuck,   // tuned to and marked active, but no action is running and the scene does not move
 		kFrozen,  // active, but has not moved on for a very long time
 		kRacing   // active, but skipping through tracks far too fast
 	};
@@ -40,8 +43,12 @@ namespace SilentRadioFix
 				return "ALIVE";
 			case Verdict::kGap:
 				return "GAP";
+			case Verdict::kIdle:
+				return "IDLE";
 			case Verdict::kSilent:
 				return "SILENT";
+			case Verdict::kStuck:
+				return "STUCK";
 			case Verdict::kFrozen:
 				return "FROZEN?";
 			case Verdict::kRacing:
@@ -80,14 +87,23 @@ namespace SilentRadioFix
 		bool          active{ false };
 		std::uint32_t phase{ 0 };
 		bool          beginsWithQuest{ false };
+		bool          actionRunning{ false };
 	};
 
 	class Station
 	{
 	public:
-		Verdict Update(bool a_questRunning, const std::vector<SceneState>& a_scenes, double a_dt, const Limits& a_limits = {})
+		Verdict Update(bool a_questRunning, bool a_tuned, const std::vector<SceneState>& a_scenes, double a_dt, const Limits& a_limits = {})
 		{
 			clock += a_dt;
+
+			// Stations nobody listens to skip and stall in ways that are normal for them, so what
+			// happened before tuning in says nothing about what the player hears.
+			if (a_tuned != tuned) {
+				tuned = a_tuned;
+				stillFor = 0.0;
+				changes.clear();
+			}
 
 			if (!a_questRunning) {
 				ResetTimers();
@@ -95,11 +111,13 @@ namespace SilentRadioFix
 				return verdict = Verdict::kOff;
 			}
 
+			bool                       actionRunning = false;
 			std::vector<std::uint64_t> now;
 			for (const auto& scene : a_scenes) {
 				if (scene.active) {
 					now.push_back((static_cast<std::uint64_t>(scene.id) << 32) | scene.phase);
 					lastActive = scene.id;
+					actionRunning = actionRunning || scene.actionRunning;
 				}
 			}
 			std::ranges::sort(now);
@@ -108,11 +126,15 @@ namespace SilentRadioFix
 				signature.clear();
 				changes.clear();
 				unchangedFor = 0.0;
+				stillFor = 0.0;
 				quietFor += a_dt;
-				return verdict = quietFor >= a_limits.quietGrace ? Verdict::kSilent : Verdict::kGap;
+				if (quietFor < a_limits.quietGrace)
+					return verdict = Verdict::kGap;
+				return verdict = lastActive || tuned ? Verdict::kSilent : Verdict::kIdle;
 			}
 
 			quietFor = 0.0;
+			stillFor = tuned && !actionRunning && now == signature ? stillFor + a_dt : 0.0;
 			if (now != signature) {
 				if (!signature.empty())
 					changes.push_back(clock);
@@ -124,6 +146,9 @@ namespace SilentRadioFix
 
 			while (!changes.empty() && clock - changes.front() > a_limits.raceWindow)
 				changes.pop_front();
+
+			if (stillFor >= a_limits.stuckAfter)
+				return verdict = Verdict::kStuck;
 
 			// Once racing, stay racing until it clearly calms down, so the log does not flicker.
 			const auto raceLimit = verdict == Verdict::kRacing ? a_limits.raceChanges / 2 : a_limits.raceChanges;
@@ -149,6 +174,8 @@ namespace SilentRadioFix
 
 		[[nodiscard]] bool    WasHeard() const noexcept { return lastActive.has_value(); }
 		[[nodiscard]] double  QuietFor() const noexcept { return quietFor; }
+		[[nodiscard]] double  StillFor() const noexcept { return stillFor; }
+		[[nodiscard]] bool    IsTuned() const noexcept { return tuned; }
 		[[nodiscard]] double  UnchangedFor() const noexcept { return unchangedFor; }
 		[[nodiscard]] Verdict GetVerdict() const noexcept { return verdict; }
 
@@ -157,6 +184,7 @@ namespace SilentRadioFix
 		{
 			quietFor = 0.0;
 			unchangedFor = 0.0;
+			stillFor = 0.0;
 			changes.clear();
 		}
 
@@ -164,6 +192,8 @@ namespace SilentRadioFix
 		double                       clock{ 0.0 };
 		double                       quietFor{ 0.0 };
 		double                       unchangedFor{ 0.0 };
+		double                       stillFor{ 0.0 };
+		bool                         tuned{ false };
 		std::deque<double>           changes;
 		std::vector<std::uint64_t>   signature;
 		std::optional<std::uint32_t> lastActive;
