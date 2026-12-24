@@ -3,6 +3,7 @@ name: build
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 env:
@@ -11,6 +12,22 @@ env:
   XSE_FO4_MODS_PATH: ${{ github.workspace }}/dist
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Get the plugin source
+        uses: actions/checkout@v6
+
+      - name: Run the logic tests
+        run: |
+          for name in tracker policy settings; do
+            g++ -std=c++20 -Wall -Wextra "tests/${name}_test.cpp" -o "${name}_test"
+          done
+          ./tracker_test
+          ./policy_test
+          ./settings_test mod/F4SE/Plugins/SilentRadioFix.ini
+
   build:
     runs-on: windows-latest
     timeout-minutes: 45
@@ -34,17 +51,18 @@ jobs:
         run: xmake config -y --arch=x64 --mode=releasedbg
 
       - name: Build
-        run: xmake build -y -v RadioWatchdog
+        run: xmake build -y -v SilentRadioFix
 
       - name: Collect the mod files
         shell: bash
         run: |
-          dll="$(find build -name RadioWatchdog.dll | head -n 1)"
+          dll="$(find build -name SilentRadioFix.dll | head -n 1)"
           if [ -z "$dll" ]; then
-            echo "::error::The build finished but RadioWatchdog.dll was not found"
+            echo "::error::The build finished but SilentRadioFix.dll was not found"
             exit 1
           fi
-          mkdir -p package/F4SE/Plugins
+          mkdir -p package
+          cp -r mod/. package/
           cp "$dll" package/F4SE/Plugins/
           pdb="${dll%.dll}.pdb"
           if [ -f "$pdb" ]; then cp "$pdb" package/F4SE/Plugins/; fi
@@ -52,6 +70,6 @@ jobs:
       - name: Upload the mod
         uses: actions/upload-artifact@v6
         with:
-          name: RadioWatchdog
+          name: SilentRadioFix
           path: package
           if-no-files-found: error

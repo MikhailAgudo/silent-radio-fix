@@ -1,10 +1,7 @@
 #include "../src/Tracker.h"
-#include <cstdio>
-#include <cstdlib>
+#include "check.h"
 
-using namespace Watchdog;
-static int failures = 0;
-#define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); ++failures; } } while (0)
+using namespace SilentRadioFix;
 
 int main()
 {
@@ -13,58 +10,126 @@ int main()
 
 	{  // quest stopped = off, never silent
 		Station s; Verdict v{};
-		for (int i = 0; i < 500; ++i) v = s.Update(false, Scenes{ { 1, false, 0, true } }, dt);
+		for (int i = 0; i < 500; ++i) v = s.Update(false, false, Scenes{ { 1, false, 0, true } }, dt);
 		CHECK(v == Verdict::kOff);
 	}
 	{  // healthy: one phase change every ~3 minutes for 3 hours
 		Station s; bool ok = true;
-		for (int i = 0; i < 5400; ++i) ok &= s.Update(true, Scenes{ { 1, true, std::uint32_t(i / 90), true } }, dt) == Verdict::kAlive;
+		for (int i = 0; i < 5400; ++i) ok &= s.Update(true, false, Scenes{ { 1, true, std::uint32_t(i / 90), true } }, dt) == Verdict::kAlive;
 		CHECK(ok);
 	}
 	{  // short gap between chained scenes is tolerated, then the station carries on
-		Station s; s.Update(true, Scenes{ { 1, true, 0, true }, { 2, false, 0, false } }, dt);
-		for (int i = 0; i < 10; ++i) CHECK(s.Update(true, Scenes{ { 1, false, 0, true }, { 2, false, 0, false } }, dt) == Verdict::kGap);
-		CHECK(s.Update(true, Scenes{ { 1, false, 0, true }, { 2, true, 0, false } }, dt) == Verdict::kAlive);
+		Station s; s.Update(true, false, Scenes{ { 1, true, 0, true }, { 2, false, 0, false } }, dt);
+		for (int i = 0; i < 10; ++i) CHECK(s.Update(true, false, Scenes{ { 1, false, 0, true }, { 2, false, 0, false } }, dt) == Verdict::kGap);
+		CHECK(s.Update(true, false, Scenes{ { 1, false, 0, true }, { 2, true, 0, false } }, dt) == Verdict::kAlive);
 		CHECK(s.QuietFor() == 0.0);
 	}
-	{  // dies mid-session: silent at 60s, restart candidate is the last scene heard
+	{  // dies mid-session: silent at 60s, restart candidate is the scene that starts with the quest
 		Station s; const Scenes dead{ { 1, false, 0, true }, { 2, false, 0, false } };
-		s.Update(true, Scenes{ { 1, false, 0, true }, { 2, true, 3, false } }, dt);
-		int n = 0; while (s.Update(true, dead, dt) != Verdict::kSilent) ++n;
-		CHECK(n == 29); CHECK(s.WasHeard()); CHECK(s.RestartCandidate(dead) == 2u);
+		s.Update(true, false, Scenes{ { 1, false, 0, true }, { 2, true, 3, false } }, dt);
+		int n = 0; while (s.Update(true, false, dead, dt) != Verdict::kSilent) ++n;
+		CHECK(n == 29); CHECK(s.WasHeard()); CHECK(s.RestartCandidate(dead) == 1u);
+		CHECK(s.RestartCandidate(Scenes{ { 1 }, { 2 } }) == 2u);  // no such scene: the last one heard
 	}
-	{  // already dead when the save loads (the case we care about)
+	{  // never heard and not tuned to: may be waiting for the story, so only idle
+		Station s; const Scenes dead{ { 5, false, 0, false } };
+		Verdict v{}; for (int i = 0; i < 300; ++i) v = s.Update(true, false, dead, dt);
+		CHECK(v == Verdict::kIdle); CHECK(!s.WasHeard());
+		CHECK(s.Update(true, true, dead, dt) == Verdict::kSilent);
+		CHECK(s.Update(true, false, dead, dt) == Verdict::kIdle);
+	}
+	{  // stuck, as logged for Classical Radio: active at phase 22, no action running
+		Station s; const Scenes stuck{ { 0x31C1B, true, 22, true, false } };
+		Verdict v{}; for (int i = 0; i < 300; ++i) v = s.Update(true, false, stuck, dt);
+		CHECK(v == Verdict::kAlive);  // untuned stations may stall without being broken
+		int n = 0; while (s.Update(true, true, stuck, dt) != Verdict::kStuck) ++n;
+		CHECK(n == 6);  // the first sample only starts the count
+		CHECK(s.RestartCandidate(stuck) == 0x31C1Bu);
+		CHECK(s.Update(true, true, Scenes{ { 0x31C1B, true, 0, true, true } }, dt) == Verdict::kAlive);
+	}
+	{  // the second in-game log: only 7 samples of Classical Radio before the Pip-Boy paused the game again
+		Station s; const Scenes stuck{ { 0x31C1B, true, 22, true, false } };
+		s.Update(true, false, stuck, 1.999);
+		Verdict v{}; for (int i = 0; i < 7; ++i) v = s.Update(true, true, stuck, 1.999);
+		CHECK(v == Verdict::kStuck);
+	}
+	{  // Atomic Radio after a restart by hand: 6 seconds at phase 0 with nothing running, then playing
+		Station s; s.Update(true, true, Scenes{ { 0x1A000801, false, 0, true } }, dt); bool ok = true;
+		for (int i = 0; i < 4; ++i) ok &= s.Update(true, true, Scenes{ { 0x1A000801, true, 0, true, false } }, dt) == Verdict::kAlive;
+		CHECK(ok);
+	}
+	{  // tuned and playing one long track: an action is running, so never stuck
+		Station s; bool ok = true;
+		for (int i = 0; i < 900; ++i) ok &= s.Update(true, true, Scenes{ { 1, true, 4, true, true } }, dt) == Verdict::kAlive;
+		CHECK(ok);
+	}
+	{  // tuned with brief breaks between actions: not stuck
+		Station s; bool ok = true;
+		for (int i = 0; i < 900; ++i) ok &= s.Update(true, true, Scenes{ { 1, true, std::uint32_t(i / 10), true, i % 10 > 4 } }, dt) == Verdict::kAlive;
+		CHECK(ok);
+	}
+	{  // skipping while nobody listens is forgotten on tuning in
+		Station s; Verdict v{}; std::uint32_t p = 0;
+		for (int i = 0; i < 40; ++i) v = s.Update(true, false, Scenes{ { 1, true, ++p, true } }, dt);
+		CHECK(v == Verdict::kRacing);
+		CHECK(s.Update(true, true, Scenes{ { 1, true, p, true, true } }, dt) == Verdict::kAlive);
+	}
+	{  // tuned to a station that is inactive when the save loads
 		Station s; const Scenes dead{ { 5, false, 0, false }, { 7, false, 0, true } };
-		Verdict v{}; for (int i = 0; i < 30; ++i) v = s.Update(true, dead, dt);
+		Verdict v{}; for (int i = 0; i < 30; ++i) v = s.Update(true, true, dead, dt);
 		CHECK(v == Verdict::kSilent); CHECK(!s.WasHeard()); CHECK(s.RestartCandidate(dead) == 7u);
 		CHECK(Station{}.RestartCandidate(Scenes{ { 5 }, { 6 } }) == 5u); CHECK(!Station{}.RestartCandidate({}));
 	}
 	{  // racing: a new track about every second, then it recovers without flicker
 		Station s; Verdict v{}; std::uint32_t p = 0;
-		for (int i = 0; i < 40; ++i) v = s.Update(true, Scenes{ { 1, true, p += 2, true } }, dt);
+		for (int i = 0; i < 40; ++i) v = s.Update(true, false, Scenes{ { 1, true, p += 2, true } }, dt);
 		CHECK(v == Verdict::kRacing);
 		int flips = 0; Verdict last = v;
-		for (int i = 0; i < 60; ++i) { v = s.Update(true, Scenes{ { 1, true, p, true } }, dt); flips += v != last; last = v; }
+		for (int i = 0; i < 60; ++i) { v = s.Update(true, false, Scenes{ { 1, true, p, true } }, dt); flips += v != last; last = v; }
 		CHECK(v == Verdict::kAlive); CHECK(flips == 1);
 	}
 	{  // short host lines every 5s must not count as racing
 		Station s; bool ok = true;
-		for (int i = 0; i < 900; ++i) ok &= s.Update(true, Scenes{ { 1, true, std::uint32_t(i * 2 / 5), true } }, dt) == Verdict::kAlive;
+		for (int i = 0; i < 900; ++i) ok &= s.Update(true, false, Scenes{ { 1, true, std::uint32_t(i * 2 / 5), true } }, dt) == Verdict::kAlive;
 		CHECK(ok);
 	}
 	{  // stuck on one track: fine at 40 min, flagged past 45
 		Station s; Verdict v{};
-		for (int i = 0; i < 1200; ++i) v = s.Update(true, Scenes{ { 1, true, 4, true } }, dt);
+		for (int i = 0; i < 1200; ++i) v = s.Update(true, false, Scenes{ { 1, true, 4, true } }, dt);
 		CHECK(v == Verdict::kAlive);
-		for (int i = 0; i < 200; ++i) v = s.Update(true, Scenes{ { 1, true, 4, true } }, dt);
+		for (int i = 0; i < 200; ++i) v = s.Update(true, false, Scenes{ { 1, true, 4, true } }, dt);
 		CHECK(v == Verdict::kFrozen);
 	}
 	{  // story shuts a station down after it was silent: goes back to off
-		Station s; for (int i = 0; i < 60; ++i) s.Update(true, Scenes{ { 1 } }, dt);
+		Station s; for (int i = 0; i < 60; ++i) s.Update(true, true, Scenes{ { 1 } }, dt);
 		CHECK(s.GetVerdict() == Verdict::kSilent);
-		CHECK(s.Update(false, Scenes{ { 1 } }, dt) == Verdict::kOff);
-		CHECK(s.Update(true, Scenes{ { 1 } }, dt) == Verdict::kGap);
+		CHECK(s.Update(false, false, Scenes{ { 1 } }, dt) == Verdict::kOff);
+		CHECK(s.Update(true, true, Scenes{ { 1 } }, dt) == Verdict::kGap);
 	}
-	std::printf(failures ? "%d check(s) failed\n" : "all tracker checks passed\n", failures);
-	return failures ? EXIT_FAILURE : EXIT_SUCCESS;
+	{  // while something is active, only that scene is restarted, and never ordinary dialogue
+		Station s; const Scenes stuck{ { 1, false, 0, true }, { 2, true, 5, false } };
+		s.Update(true, true, stuck, dt);
+		CHECK(s.RestartCandidate(stuck) == 2u);
+		CHECK(!s.RestartCandidate(Scenes{ { 1, false, 0, true }, { 3, true, 0, false, false, false } }));
+		CHECK(s.RestartCandidate(Scenes{ { 3, false, 0, true, false, false }, { 4 } }) == 4u);
+	}
+	{  // splitting a quest into stations
+		using Members = std::vector<std::size_t>;
+		CHECK(SplitByFrequency({}).empty());
+		const auto one = SplitByFrequency({ std::nullopt, 98.0f, 98.0f, std::nullopt });
+		CHECK(one.size() == 1 && one[0].frequency == 98.0f && (one[0].members == Members{ 0, 1, 2, 3 }));
+		const auto several = SplitByFrequency({ 86.0f, 87.0f, std::nullopt, 86.0f });
+		CHECK(several.size() == 3 && (several[0].members == Members{ 0, 3 }) && (several[1].members == Members{ 1 }));
+		CHECK(several.size() == 3 && !several[2].frequency && (several[2].members == Members{ 2 }));
+		const auto none = SplitByFrequency({ std::nullopt, std::nullopt });
+		CHECK(none.size() == 1 && !none[0].frequency && (none[0].members == Members{ 0, 1 }));
+	}
+	{  // shared frequencies: grouped by station, unknown ones never match each other
+		using Groups = std::vector<std::vector<std::size_t>>;
+		CHECK(SharedFrequencies({}).empty());
+		CHECK(SharedFrequencies({ 91.0f, 98.0f, std::nullopt, std::nullopt }).empty());
+		CHECK(SharedFrequencies({ 91.0f, 91.1f }).empty());
+		CHECK((SharedFrequencies({ 91.0f, 98.0f, std::nullopt, 91.0f, 98.0f, 91.001f }) == Groups{ { 0, 3, 5 }, { 1, 4 } }));
+	}
+	return Report("tracker");
 }

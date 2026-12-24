@@ -1,17 +1,23 @@
-// RadioWatchdog 0.1 - LOG ONLY.
+// Silent Radio Fix 0.3.0
 // Finds every scene-based radio station, watches it, and writes down what it sees.
-// This build never starts, stops or changes anything in the game.
+// It also restarts the station you are tuned to when it is stuck, unless the INI says Mode=log.
+// Everything that changes the game is in Repair.cpp.
 
+#include "Policy.h"
+#include "Repair.h"
+#include "Settings.h"
 #include "Tracker.h"
 
 namespace
 {
 	using Clock = std::chrono::steady_clock;
-	using Watchdog::Verdict;
+	using SilentRadioFix::Verdict;
 
+	constexpr auto   kSettingsPath = "Data/F4SE/Plugins/SilentRadioFix.ini";
 	constexpr auto   kSamplePeriod = 2s;
 	constexpr double kMaxStep = 5.0;            // a pause or load screen never counts as more than this
 	constexpr double kSummaryEvery = 10.0 * 60.0;
+	constexpr double kTunedRecheck = 10.0;      // a second look at the tuned station shows whether its sound values move
 
 	struct TrackedScene
 	{
@@ -26,13 +32,20 @@ namespace
 	{
 		RE::TESQuest*             quest{ nullptr };
 		std::vector<TrackedScene> scenes;
-		Watchdog::Station         state;
+		SilentRadioFix::Station   state;
+		SilentRadioFix::Repair    repair;
+		std::uint32_t             repairScene{ 0 };
+		std::set<std::uint32_t>   activeAtRepair;
+		bool                      mayRepair{ false };
+		bool                      alwaysOn{ false };
 		std::string               label;
 		std::optional<float>      frequency;
 		Verdict                   reported{ Verdict::kOff };
 	};
 
+	SilentRadioFix::Settings    g_settings;
 	std::vector<TrackedStation> g_stations;
+	std::atomic_uint32_t        g_session{ 0 };  // changes with every load, so late commands can be dropped
 	std::atomic_bool            g_sessionActive{ false };
 	std::atomic_bool            g_needCensus{ false };
 	std::atomic_bool            g_taskPending{ false };
@@ -40,6 +53,10 @@ namespace
 	double                      g_playedSeconds{ 0.0 };
 	double                      g_nextSummary{ 0.0 };
 	float                       g_lastTuned{ -1.0f };
+	double                      g_tunedSeconds{ 0.0 };
+	std::optional<double>       g_tunedRecheckAt;
+	std::string                 g_tunedActivity;
+	std::set<std::string>       g_loggedConflicts;
 
 	[[nodiscard]] bool HasFlag(const RE::BGSScene& a_scene, RE::BGSScene::FLAG a_flag) noexcept
 	{
@@ -49,6 +66,14 @@ namespace
 	[[nodiscard]] bool IsActive(const RE::BGSScene& a_scene) noexcept
 	{
 		return (a_scene.niFlags.flags & static_cast<std::uint32_t>(RE::BGSScene::BOOL_BITS::kActive)) != 0;
+	}
+
+	[[nodiscard]] std::size_t CountRunning(const RE::BGSScene& a_scene) noexcept
+	{
+		std::size_t count = 0;
+		for (const auto* action : a_scene.actions)
+			count += action && action->status.get() == RE::BGSSceneAction::Status::kRunning;
+		return count;
 	}
 
 	[[nodiscard]] bool IsRunning(const RE::TESQuest& a_quest) noexcept
@@ -95,6 +120,14 @@ namespace
 		return std::nullopt;
 	}
 
+	[[nodiscard]] std::optional<float> FindFrequency(const TrackedStation& a_station)
+	{
+		for (const auto& scene : a_station.scenes)
+			if (const auto frequency = FindTransmitter(*a_station.quest, *scene.form))
+				return frequency;
+		return std::nullopt;
+	}
+
 	[[nodiscard]] std::string DescribeQuest(const RE::TESQuest& a_quest)
 	{
 		const auto*       file = a_quest.GetFile(0);
@@ -108,9 +141,9 @@ namespace
 		return a_station.frequency ? std::format("{} @ {:.2f}", a_station.label, *a_station.frequency) : a_station.label;
 	}
 
-	[[nodiscard]] std::vector<Watchdog::SceneState> ReadScenes(const TrackedStation& a_station)
+	[[nodiscard]] std::vector<SilentRadioFix::SceneState> ReadScenes(const TrackedStation& a_station)
 	{
-		std::vector<Watchdog::SceneState> result;
+		std::vector<SilentRadioFix::SceneState> result;
 		result.reserve(a_station.scenes.size());
 		for (const auto& scene : a_station.scenes) {
 			result.push_back({
@@ -118,6 +151,9 @@ namespace
 				.active = IsActive(*scene.form),
 				.phase = scene.form->currentActivePhase,
 				.beginsWithQuest = HasFlag(*scene.form, RE::BGSScene::FLAG::kBeginOnQuestStart),
+				.actionRunning = CountRunning(*scene.form) > 0,
+				// The game adds the broadcast flag to some scenes only when it plays them, so look every time.
+				.radio = scene.radioAction || HasFlag(*scene.form, RE::BGSScene::FLAG::kBroadCastScene),
 			});
 		}
 		return result;
@@ -132,16 +168,87 @@ namespace
 		for (const auto* phase : form.phases)
 			phasesActive += phase && phase->active;
 
-		std::size_t actionsRunning = 0;
-		for (const auto* action : form.actions)
-			actionsRunning += action && action->status.get() == RE::BGSSceneAction::Status::kRunning;
-
+		const auto actionsRunning = CountRunning(form);
 		const bool active = IsActive(form);
 		REX::INFO("      scene {:08X} active={} phase={}/{} phasesActive={} actionsRunning={}/{} state={:08X} flags={:08X} found-by={}{}{}{}{}",
 			form.GetFormID(), active, form.currentActivePhase, form.phases.size(), phasesActive, actionsRunning, form.actions.size(),
 			form.niFlags.flags, form.flags,
 			a_scene.playerRadioFlag ? "P" : "", a_scene.broadcastFlag ? "B" : "", a_scene.radioAction ? "R" : "", a_scene.transmitter ? "T" : "",
-			active != (actionsRunning > 0) ? "  <-- signals disagree" : "");
+			active && actionsRunning == 0 ? "  <-- active, but nothing is running" : "");
+
+		// On stations that played when tuned to, one radio action was running and had a sound ID.
+		for (const auto* action : form.actions) {
+			if (!active || !action || !IsRadioAction(action))
+				continue;
+			const bool current = action->startPhase <= form.currentActivePhase && form.currentActivePhase <= action->endPhase;
+			if (!current && action->status.get() != RE::BGSSceneAction::Status::kRunning)
+				continue;
+			const auto* radio = static_cast<const RE::BGSSceneActionRadio*>(action);
+			REX::INFO("        radio action {} status={} phases={}-{} soundID={:08X} soundDone={} failTimer={:.1f}",
+				radio->uniqueID, static_cast<std::uint32_t>(radio->status.get()), radio->startPhase, radio->endPhase,
+				radio->soundID, radio->soundDone, radio->failTimer);
+		}
+	}
+
+	// Two running stations on one frequency can break playback. Each clash is logged once per loaded save.
+	void LogSharedFrequencies()
+	{
+		std::vector<std::optional<float>> frequencies;
+		frequencies.reserve(g_stations.size());
+		for (const auto& station : g_stations)
+			frequencies.push_back(IsRunning(*station.quest) ? station.frequency : std::nullopt);
+
+		for (const auto& group : SilentRadioFix::SharedFrequencies(frequencies)) {
+			std::string names;
+			for (const auto i : group)
+				names += (names.empty() ? "" : ", ") + g_stations[i].label;
+			if (g_loggedConflicts.insert(names).second)
+				REX::WARN("SHARED   {:.2f} is used by {} running stations: {}", *frequencies[group.front()], group.size(), names);
+		}
+	}
+
+	// One quest can hold several stations, each with its own transmitter.
+	void AddStations(RE::TESQuest* a_quest, std::vector<TrackedScene> a_scenes)
+	{
+		// Transmitters can only be looked up while the quest is running.
+		std::vector<std::optional<float>> frequencies(a_scenes.size());
+		if (IsRunning(*a_quest)) {
+			for (std::size_t i = 0; i < a_scenes.size(); ++i) {
+				frequencies[i] = FindTransmitter(*a_quest, *a_scenes[i].form);
+				a_scenes[i].transmitter = frequencies[i].has_value();
+			}
+		}
+
+		const std::string name = a_quest->formEditorID.c_str();
+		for (const auto& group : SilentRadioFix::SplitByFrequency(frequencies)) {
+			auto& added = g_stations.emplace_back();
+			added.quest = a_quest;
+			added.label = DescribeQuest(*a_quest);
+			added.frequency = group.frequency;
+			added.mayRepair = SilentRadioFix::MayRepair(g_settings, name);
+			added.alwaysOn = SilentRadioFix::Lists(g_settings.alwaysOn, name);
+			for (const auto i : group.members)
+				added.scenes.push_back(a_scenes[i]);
+		}
+	}
+
+	// A quest that was off during the census could not be asked for its transmitters then.
+	[[nodiscard]] bool AddLateStations()
+	{
+		bool found = false;
+		for (std::size_t i = 0; i < g_stations.size();) {
+			auto& station = g_stations[i];
+			if (station.frequency || !IsRunning(*station.quest) || !FindFrequency(station)) {
+				++i;
+				continue;
+			}
+			const auto quest = station.quest;
+			const auto scenes = std::move(station.scenes);
+			g_stations.erase(g_stations.begin() + static_cast<std::ptrdiff_t>(i));
+			AddStations(quest, scenes);
+			found = true;
+		}
+		return found;
 	}
 
 	void TakeCensus()
@@ -151,6 +258,10 @@ namespace
 		g_playedSeconds = 0.0;
 		g_nextSummary = kSummaryEvery;
 		g_lastTuned = -1.0f;
+		g_tunedSeconds = 0.0;
+		g_tunedRecheckAt.reset();
+		g_tunedActivity.clear();
+		g_loggedConflicts.clear();
 
 		REX::INFO("step 1: reading the scene list");
 		auto* data = RE::TESDataHandler::GetSingleton();
@@ -161,6 +272,7 @@ namespace
 
 		auto&                                           allScenes = data->GetFormArray<RE::BGSScene>();
 		std::unordered_map<RE::TESQuest*, std::size_t> index;
+		std::vector<std::pair<RE::TESQuest*, std::vector<TrackedScene>>> found;
 
 		REX::INFO("step 2: checking {} scenes for radio stations", allScenes.size());
 		for (auto* scene : allScenes) {
@@ -174,61 +286,92 @@ namespace
 			for (const auto* action : scene->actions)
 				entry.radioAction = entry.radioAction || (action && IsRadioAction(action));
 
-			// Transmitters can only be looked up while the quest is running.
-			const auto frequency = IsRunning(*quest) ? FindTransmitter(*quest, *scene) : std::nullopt;
-			entry.transmitter = frequency.has_value();
+			entry.transmitter = IsRunning(*quest) && FindTransmitter(*quest, *scene);
 
 			if (!entry.playerRadioFlag && !entry.broadcastFlag && !entry.radioAction && !entry.transmitter)
 				continue;
 
-			const auto [it, isNew] = index.try_emplace(quest, g_stations.size());
-			if (isNew) {
-				auto& added = g_stations.emplace_back();
-				added.quest = quest;
-				added.label = DescribeQuest(*quest);
-			}
-			auto& station = g_stations[it->second];
-			if (!station.frequency)
-				station.frequency = frequency;
-			station.scenes.push_back(entry);
+			const auto [it, isNew] = index.try_emplace(quest, found.size());
+			if (isNew)
+				found.emplace_back(quest, std::vector<TrackedScene>{});
+			found[it->second].second.push_back(entry);
 		}
+		for (auto& [quest, scenes] : found)
+			AddStations(quest, std::move(scenes));
 
 		std::size_t off = 0;
+		std::size_t untransmitted = 0;
 		for (const auto& station : g_stations) {
 			const bool running = IsRunning(*station.quest);
+			if (running && !station.frequency) {
+				++untransmitted;
+				REX::INFO("  {} skipped: no transmitter (holotapes and similar)", station.label);
+				continue;
+			}
 			off += !running;
 			REX::INFO("  {} quest={} questFlags={:04X} scenes={}", DescribeStation(station), running ? "running" : "OFF", station.quest->data.flags, station.scenes.size());
 			if (running)
 				for (const auto& scene : station.scenes)
-					LogScene(scene);
+					if (station.scenes.size() <= 6 || IsActive(*scene.form))
+						LogScene(scene);
 		}
 
-		REX::INFO("census done: {} stations found, {} of them switched off by the game", g_stations.size(), off);
+		REX::INFO("census done: {} stations found, {} of them switched off by the game", g_stations.size() - untransmitted, off);
 		if (g_stations.empty())
 			REX::WARN("no radio stations found; the detection rules need adjusting");
+		LogSharedFrequencies();
 	}
 
-	void LogVerdict(TrackedStation& a_station, const std::vector<Watchdog::SceneState>& a_scenes, Verdict a_verdict)
+	[[nodiscard]] bool IsPlaying(const TrackedStation& a_station)
+	{
+		return IsRunning(*a_station.quest) && std::ranges::any_of(a_station.scenes, [](const auto& a_scene) { return IsActive(*a_scene.form) && CountRunning(*a_scene.form) > 0; });
+	}
+
+	// A broadcast that has ended may be finished for good, for example when the story moved on. It is only
+	// started again on stations listed as always on, or heard earlier and built from repeating scenes.
+	[[nodiscard]] bool IsMeantToPlay(const TrackedStation& a_station)
+	{
+		return a_station.alwaysOn || (a_station.state.WasHeard() && std::ranges::any_of(a_station.scenes, [](const auto& a_scene) {
+			return HasFlag(*a_scene.form, RE::BGSScene::FLAG::kRepeats);
+		}));
+	}
+
+	void LogVerdict(TrackedStation& a_station, const std::vector<SilentRadioFix::SceneState>& a_scenes, Verdict a_verdict)
 	{
 		const auto name = DescribeStation(a_station);
 		switch (a_verdict) {
+			case Verdict::kStuck:
+				{
+					REX::WARN("STUCK    {} - tuned in and marked as playing, but nothing has run or moved for {:.0f}s", name, a_station.state.StillFor());
+					if (const auto target = a_station.state.RestartCandidate(a_scenes); target && !a_station.mayRepair) {
+						REX::WARN("         not repaired automatically (scene {:08X}). To try it by hand, type in the console: StopScene {:08X}", *target, *target);
+						REX::WARN("         then close the console for a few seconds and type: StartScene {:08X}", *target);
+					}
+					break;
+				}
 			case Verdict::kSilent:
 				{
 					const auto target = a_station.state.RestartCandidate(a_scenes);
 					REX::WARN("SILENT   {} - quest running, nothing playing for {:.0f}s ({})", name, a_station.state.QuietFor(),
 						a_station.state.WasHeard() ? "was playing earlier this session" : "not heard since this save loaded");
-					if (target)
-						REX::WARN("         would restart scene {:08X}. To try it by hand, type in the console: StartScene {:08X}", *target, *target);
+					if (target && a_station.mayRepair && !IsMeantToPlay(a_station)) {
+						REX::WARN("         not started automatically, because it may have ended on purpose. To try it by hand, type in the console: StartScene {:08X}", *target);
+						REX::WARN("         if that is right, add {} to AlwaysOn in SilentRadioFix.ini", a_station.quest->formEditorID.c_str());
+					} else if (target && !a_station.mayRepair)
+						REX::WARN("         not repaired automatically (scene {:08X}). To try it by hand, type in the console: StartScene {:08X}", *target, *target);
 					break;
 				}
 			case Verdict::kFrozen:
 				REX::WARN("FROZEN?  {} - no track change for {:.0f} min", name, a_station.state.UnchangedFor() / 60.0);
 				break;
 			case Verdict::kRacing:
-				REX::WARN("RACING?  {} - skipping through tracks", name);
+				if (a_station.state.IsTuned())
+					REX::WARN("RACING?  {} - skipping through tracks while tuned in", name);
+				else
+					REX::INFO("RACING?  {} - skipping through tracks with nobody listening", name);
 				break;
 			default:
-				REX::INFO("{:<8} {}", Watchdog::ToString(a_verdict), name);
+				REX::INFO("{:<8} {}", SilentRadioFix::ToString(a_verdict), name);
 				break;
 		}
 		for (const auto& scene : a_station.scenes)
@@ -236,7 +379,95 @@ namespace
 				LogScene(scene);
 	}
 
-	void LogTuning()
+	void RepairStation(TrackedStation& a_station, const std::vector<SilentRadioFix::SceneState>& a_scenes, Verdict a_verdict, double a_step)
+	{
+		using SilentRadioFix::RepairAction;
+		using SilentRadioFix::RepairEvent;
+
+		auto&      repair = a_station.repair;
+		const bool wasBusy = repair.IsBusy();
+		const auto candidate = a_station.state.RestartCandidate(a_scenes);
+		if (!wasBusy && !repair.IsUnfinished())
+			a_station.repairScene = candidate.value_or(0);
+
+		SilentRadioFix::RepairInput input{ .verdict = a_verdict, .tuned = a_station.state.IsTuned(), .mayStop = true };
+		for (const auto& scene : a_scenes) {
+			input.targetActive = input.targetActive || (scene.active && scene.id == a_station.repairScene);
+			input.successor = input.successor || (scene.active && wasBusy && !a_station.activeAtRepair.contains(scene.id));
+			input.playing = input.playing || (scene.active && scene.actionRunning);
+		}
+		for (const auto& scene : a_station.scenes)
+			if (scene.form->GetFormID() == a_station.repairScene && HasFlag(*scene.form, RE::BGSScene::FLAG::kStopQuestOnEnd))
+				input.mayStop = false;
+		input.mayStart = IsMeantToPlay(a_station);
+
+		// One repair at a time, and none while another station is playing on the same frequency.
+		input.mayBegin = a_station.repairScene != 0 && std::ranges::none_of(g_stations, [&](const auto& a_other) {
+			if (&a_other == &a_station)
+				return false;
+			return a_other.repair.IsBusy() || (a_other.frequency && SilentRadioFix::SameFrequency(*a_other.frequency, *a_station.frequency) && IsPlaying(a_other));
+		});
+
+		const auto out = repair.Update(input, a_step, { .maxAttempts = g_settings.maxAttempts });
+		const auto name = DescribeStation(a_station);
+		const auto attempt = repair.Attempts();
+
+		if (out.event == RepairEvent::kBegan) {
+			a_station.activeAtRepair.clear();
+			for (const auto& scene : a_scenes)
+				if (scene.active)
+					a_station.activeAtRepair.insert(scene.id);
+			REX::INFO("REPAIR   {} - attempt {} of {} on scene {:08X}", name, attempt, g_settings.maxAttempts, a_station.repairScene);
+		}
+
+		const auto stillValid = [session = g_session.load()]() { return g_sessionActive && g_session == session; };
+		if (out.action == RepairAction::kStop)
+			SilentRadioFix::SceneCommands::Stop(a_station.repairScene, stillValid);
+		else if (out.action == RepairAction::kStart)
+			SilentRadioFix::SceneCommands::Start(a_station.repairScene, stillValid);
+
+		switch (out.event) {
+			case RepairEvent::kWorked:
+				REX::INFO("REPAIRED {} - {}", name, input.playing ? "playing again" : "started again, but you are no longer tuned in");
+				break;
+			case RepairEvent::kFailed:
+				REX::WARN("REPAIR   {} - attempt {} did not work; it will be tried again later", name, attempt);
+				break;
+			case RepairEvent::kGaveUp:
+				REX::WARN("REPAIR   {} - attempt {} did not work; leaving it alone until the next load", name, attempt);
+				break;
+			case RepairEvent::kRefused:
+				REX::WARN("REPAIR   {} - not touched, because stopping this scene would also stop its quest", name);
+				break;
+			case RepairEvent::kQuestStopped:
+				REX::WARN("REPAIR   {} - its quest stopped during the repair; leaving it alone until the next load", name);
+				break;
+			default:
+				return;
+		}
+		for (const auto& scene : a_station.scenes)
+			if (scene.form->GetFormID() == a_station.repairScene || IsActive(*scene.form))
+				LogScene(scene);
+	}
+
+	void LogTunedStations(float a_tuned, std::string_view a_word)
+	{
+		bool matched = false;
+		for (const auto& station : g_stations) {
+			if (!station.frequency || !SilentRadioFix::SameFrequency(*station.frequency, a_tuned))
+				continue;
+			matched = true;
+			REX::INFO("{:<8} {:.2f} = {} -> {}", a_word, a_tuned, DescribeStation(station), SilentRadioFix::ToString(station.state.GetVerdict()));
+			for (const auto& scene : station.scenes)
+				if (station.scenes.size() <= 6 || IsActive(*scene.form))
+					LogScene(scene);
+		}
+		if (!matched)
+			REX::INFO("{:<8} {:.2f}, which matches no station in the census", a_word, a_tuned);
+	}
+
+	// 0 means the Pip-Boy radio is off.
+	[[nodiscard]] float ReadTunedFrequency()
 	{
 		static bool firstCall = true;
 		if (firstCall)
@@ -247,35 +478,67 @@ namespace
 			REX::INFO("step 4: all reads worked");
 			firstCall = false;
 		}
+		return tuned;
+	}
 
-		if (tuned == g_lastTuned)
+	// Shows a tuned station starting, stopping or changing track, including after a console command.
+	void LogTunedActivity(float a_tuned)
+	{
+		std::string activity;
+		for (const auto& station : g_stations) {
+			if (a_tuned <= 0.0f || !station.frequency || !SilentRadioFix::SameFrequency(*station.frequency, a_tuned))
+				continue;
+			bool any = false;
+			for (const auto& scene : station.scenes) {
+				if (!IsActive(*scene.form))
+					continue;
+				any = true;
+				activity += std::format(" [{:08X} phase {}/{} {}]", scene.form->GetFormID(), scene.form->currentActivePhase,
+					scene.form->phases.size(), CountRunning(*scene.form) > 0 ? "running" : "nothing running");
+			}
+			if (!any)
+				activity += std::format(" [{} no active scene]", station.label);
+		}
+		if (activity == g_tunedActivity)
 			return;
-		g_lastTuned = tuned;
+		g_tunedActivity = activity;
+		if (!activity.empty())
+			REX::INFO("NOW      {:.2f}{}", a_tuned, activity);
+	}
 
-		if (tuned <= 0.0f) {
+	void LogTuning(float a_tuned, double a_step)
+	{
+		if (a_tuned == g_lastTuned) {
+			g_tunedSeconds += a_step;
+			if (g_tunedRecheckAt && g_playedSeconds >= *g_tunedRecheckAt) {
+				g_tunedRecheckAt.reset();
+				LogTunedStations(a_tuned, "STILL ON");
+			}
+			return;
+		}
+		if (g_lastTuned > 0.0f)
+			REX::INFO("LEFT     {:.2f} after {:.0f}s with the game unpaused", g_lastTuned, g_tunedSeconds);
+		g_lastTuned = a_tuned;
+		g_tunedSeconds = 0.0;
+		g_tunedRecheckAt.reset();
+
+		if (a_tuned <= 0.0f) {
 			REX::INFO("TUNED    Pip-Boy radio is off");
 			return;
 		}
-		bool matched = false;
-		for (const auto& station : g_stations) {
-			if (station.frequency && std::abs(*station.frequency - tuned) < 0.005f) {
-				REX::INFO("TUNED    {:.2f} = {} -> {}", tuned, DescribeStation(station), Watchdog::ToString(station.state.GetVerdict()));
-				matched = true;
-			}
-		}
-		if (!matched)
-			REX::INFO("TUNED    {:.2f}, which matches no station in the census", tuned);
+		LogTunedStations(a_tuned, "TUNED");
+		g_tunedRecheckAt = g_playedSeconds + kTunedRecheck;
 	}
 
 	void LogSummary()
 	{
 		REX::INFO("---- summary after {:.0f} min of play ----", g_playedSeconds / 60.0);
 		for (const auto& station : g_stations)
-			if (station.state.GetVerdict() != Verdict::kOff)
-				REX::INFO("  {:<8} {}", Watchdog::ToString(station.state.GetVerdict()), DescribeStation(station));
+			if (station.frequency && station.state.GetVerdict() != Verdict::kOff)
+				REX::INFO("  {:<8} {}", SilentRadioFix::ToString(station.state.GetVerdict()), DescribeStation(station));
 	}
 
-	// Runs on the game's main thread.
+	// Runs in the game's own update queue. The logs show that its thread varies.
 	void Sample()
 	{
 		const auto now = Clock::now();
@@ -294,18 +557,32 @@ namespace
 		}
 
 		g_playedSeconds += step;
+		bool recheckFrequencies = AddLateStations();
+		const float tuned = ReadTunedFrequency();
 		for (auto& station : g_stations) {
+			const bool running = IsRunning(*station.quest);
+			if (!station.frequency)
+				continue;
+
 			const auto scenes = ReadScenes(station);
-			const auto verdict = station.state.Update(IsRunning(*station.quest), scenes, step);
+			const bool isTuned = tuned > 0.0f && SilentRadioFix::SameFrequency(*station.frequency, tuned);
+			const auto verdict = station.state.Update(running, isTuned, scenes, step);
 
 			// Only log changes. Short gaps between tracks are normal and would only fill the log.
-			if (verdict == Verdict::kGap || verdict == station.reported)
-				continue;
-			station.reported = verdict;
-			LogVerdict(station, scenes, verdict);
-		}
+			if (verdict != Verdict::kGap && verdict != station.reported) {
+				station.reported = verdict;
+				recheckFrequencies = recheckFrequencies || verdict != Verdict::kOff;
+				LogVerdict(station, scenes, verdict);
+			}
 
-		LogTuning();
+			if (station.mayRepair)
+				RepairStation(station, scenes, verdict, step);
+		}
+		if (recheckFrequencies)
+			LogSharedFrequencies();
+
+		LogTuning(tuned, step);
+		LogTunedActivity(tuned);
 
 		if (g_playedSeconds >= g_nextSummary) {
 			g_nextSummary += kSummaryEvery;
@@ -332,15 +609,42 @@ namespace
 		});
 	}
 
+	void LoadSettings()
+	{
+		std::ifstream file(kSettingsPath);
+		if (!file)
+			REX::WARN("{} not found; using the defaults", kSettingsPath);
+		g_settings = SilentRadioFix::ReadSettings(file);
+		for (const auto& line : g_settings.problems)
+			REX::WARN("setting not understood and ignored: {}", line);
+
+		if (!g_settings.fix) {
+			REX::INFO("Mode=log: stations are watched and never changed");
+			return;
+		}
+		const auto join = [](const std::vector<std::string>& a_names) {
+			std::string result;
+			for (const auto& name : a_names)
+				result += (result.empty() ? "" : ", ") + name;
+			return result.empty() ? "none"s : result;
+		};
+		REX::INFO("Mode=fix: the station you are tuned to is restarted when it is stuck, up to {} times", g_settings.maxAttempts);
+		REX::INFO("  never touched: {}", join(g_settings.ignore));
+		REX::INFO("  also started again after ending: {}", join(g_settings.alwaysOn));
+		SilentRadioFix::SceneCommands::Prepare();
+	}
+
 	void OnMessage(F4SE::MessagingInterface::Message* a_message)
 	{
 		switch (a_message->type) {
 			case F4SE::MessagingInterface::kPreLoadGame:
 				g_sessionActive = false;
+				++g_session;
 				break;
 			case F4SE::MessagingInterface::kPostLoadGame:
 			case F4SE::MessagingInterface::kNewGame:
 				REX::INFO("==== save loaded or new game started ====");
+				++g_session;
 				g_needCensus = true;
 				g_sessionActive = true;
 				StartTimer();
@@ -354,7 +658,7 @@ namespace
 F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 {
 	F4SE::Init(a_f4se, F4SE::InitInfo{ .logRotate = 3 });
-	REX::INFO("LOG ONLY build: this plugin watches radio stations and never changes them");
+	LoadSettings();
 
 	const auto* messaging = F4SE::GetMessagingInterface();
 	if (!messaging || !F4SE::GetTaskInterface() || !messaging->RegisterListener(OnMessage)) {
