@@ -16,7 +16,7 @@ namespace SilentRadioFix
 	struct Limits
 	{
 		double      quietGrace = 60.0;          // seconds of "nothing playing" before a station counts as silent
-		double      stuckAfter = 15.0;          // seconds a tuned station may sit still with no action running
+		double      stuckAfter = 7.0;           // seconds a tuned station may sit still with no action running (about 4 samples)
 		double      frozenAfter = 45.0 * 60.0;  // seconds on one track before it looks stuck (radio shows can be long)
 		double      raceWindow = 60.0;          // seconds looked at when checking for track-skipping
 		std::size_t raceChanges = 20;           // changes inside that window that count as racing
@@ -99,7 +99,8 @@ namespace SilentRadioFix
 
 			// Stations nobody listens to skip and stall in ways that are normal for them, so what
 			// happened before tuning in says nothing about what the player hears.
-			if (a_tuned != tuned) {
+			const bool justTuned = a_tuned != tuned;
+			if (justTuned) {
 				tuned = a_tuned;
 				stillFor = 0.0;
 				changes.clear();
@@ -134,7 +135,7 @@ namespace SilentRadioFix
 			}
 
 			quietFor = 0.0;
-			stillFor = tuned && !actionRunning && now == signature ? stillFor + a_dt : 0.0;
+			stillFor = tuned && !justTuned && !actionRunning && now == signature ? stillFor + a_dt : 0.0;
 			if (now != signature) {
 				if (!signature.empty())
 					changes.push_back(clock);

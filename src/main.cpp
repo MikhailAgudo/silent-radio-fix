@@ -1,4 +1,4 @@
-// Silent Radio Fix 0.1 - LOG ONLY.
+// Silent Radio Fix 0.1.1 - LOG ONLY.
 // Finds every scene-based radio station, watches it, and writes down what it sees.
 // This build never starts, stops or changes anything in the game.
 
@@ -41,7 +41,9 @@ namespace
 	double                      g_playedSeconds{ 0.0 };
 	double                      g_nextSummary{ 0.0 };
 	float                       g_lastTuned{ -1.0f };
+	double                      g_tunedSeconds{ 0.0 };
 	std::optional<double>       g_tunedRecheckAt;
+	std::string                 g_tunedActivity;
 	std::set<std::string>       g_loggedConflicts;
 
 	[[nodiscard]] bool HasFlag(const RE::BGSScene& a_scene, RE::BGSScene::FLAG a_flag) noexcept
@@ -198,7 +200,9 @@ namespace
 		g_playedSeconds = 0.0;
 		g_nextSummary = kSummaryEvery;
 		g_lastTuned = -1.0f;
+		g_tunedSeconds = 0.0;
 		g_tunedRecheckAt.reset();
+		g_tunedActivity.clear();
 		g_loggedConflicts.clear();
 
 		REX::INFO("step 1: reading the scene list");
@@ -336,16 +340,45 @@ namespace
 		return tuned;
 	}
 
-	void LogTuning(float a_tuned)
+	// Shows a tuned station starting, stopping or changing track, including after a console command.
+	void LogTunedActivity(float a_tuned)
+	{
+		std::string activity;
+		for (const auto& station : g_stations) {
+			if (a_tuned <= 0.0f || !station.frequency || !SilentRadioFix::SameFrequency(*station.frequency, a_tuned))
+				continue;
+			bool any = false;
+			for (const auto& scene : station.scenes) {
+				if (!IsActive(*scene.form))
+					continue;
+				any = true;
+				activity += std::format(" [{:08X} phase {}/{} {}]", scene.form->GetFormID(), scene.form->currentActivePhase,
+					scene.form->phases.size(), CountRunning(*scene.form) > 0 ? "running" : "nothing running");
+			}
+			if (!any)
+				activity += std::format(" [{} no active scene]", station.label);
+		}
+		if (activity == g_tunedActivity)
+			return;
+		g_tunedActivity = activity;
+		if (!activity.empty())
+			REX::INFO("NOW      {:.2f}{}", a_tuned, activity);
+	}
+
+	void LogTuning(float a_tuned, double a_step)
 	{
 		if (a_tuned == g_lastTuned) {
+			g_tunedSeconds += a_step;
 			if (g_tunedRecheckAt && g_playedSeconds >= *g_tunedRecheckAt) {
 				g_tunedRecheckAt.reset();
 				LogTunedStations(a_tuned, "STILL ON");
 			}
 			return;
 		}
+		if (g_lastTuned > 0.0f)
+			REX::INFO("LEFT     {:.2f} after {:.0f}s with the game unpaused", g_lastTuned, g_tunedSeconds);
 		g_lastTuned = a_tuned;
+		g_tunedSeconds = 0.0;
 		g_tunedRecheckAt.reset();
 
 		if (a_tuned <= 0.0f) {
@@ -411,7 +444,8 @@ namespace
 		if (recheckFrequencies)
 			LogSharedFrequencies();
 
-		LogTuning(tuned);
+		LogTuning(tuned, step);
+		LogTunedActivity(tuned);
 
 		if (g_playedSeconds >= g_nextSummary) {
 			g_nextSummary += kSummaryEvery;

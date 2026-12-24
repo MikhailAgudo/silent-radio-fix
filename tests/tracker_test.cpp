@@ -45,9 +45,15 @@ int main()
 		Verdict v{}; for (int i = 0; i < 300; ++i) v = s.Update(true, false, stuck, dt);
 		CHECK(v == Verdict::kAlive);  // untuned stations may stall without being broken
 		int n = 0; while (s.Update(true, true, stuck, dt) != Verdict::kStuck) ++n;
-		CHECK(n == 7);
+		CHECK(n == 4);  // the first sample only starts the count
 		CHECK(s.RestartCandidate(stuck) == 0x31C1Bu);
 		CHECK(s.Update(true, true, Scenes{ { 0x31C1B, true, 0, true, true } }, dt) == Verdict::kAlive);
+	}
+	{  // the second in-game log: only 7 samples of Classical Radio before the Pip-Boy paused the game again
+		Station s; const Scenes stuck{ { 0x31C1B, true, 22, true, false } };
+		s.Update(true, false, stuck, 1.999);
+		Verdict v{}; for (int i = 0; i < 7; ++i) v = s.Update(true, true, stuck, 1.999);
+		CHECK(v == Verdict::kStuck);
 	}
 	{  // tuned and playing one long track: an action is running, so never stuck
 		Station s; bool ok = true;
@@ -56,7 +62,7 @@ int main()
 	}
 	{  // tuned with brief breaks between actions: not stuck
 		Station s; bool ok = true;
-		for (int i = 0; i < 900; ++i) ok &= s.Update(true, true, Scenes{ { 1, true, std::uint32_t(i / 10), true, i % 10 > 4 } }, dt) == Verdict::kAlive;
+		for (int i = 0; i < 900; ++i) ok &= s.Update(true, true, Scenes{ { 1, true, std::uint32_t(i / 10), true, i % 10 > 2 } }, dt) == Verdict::kAlive;
 		CHECK(ok);
 	}
 	{  // skipping while nobody listens is forgotten on tuning in
