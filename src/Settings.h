@@ -15,7 +15,7 @@ namespace SilentRadioFix
 {
 	struct Settings
 	{
-		bool                     fix{ false };
+		bool                     fix{ true };
 		std::size_t              maxAttempts{ 3 };
 		std::vector<std::string> only{ "RadioInstituteQuest", "AtomicRadioQuest" };
 		std::vector<std::string> problems;  // lines that were not understood, for the log
@@ -51,8 +51,11 @@ namespace SilentRadioFix
 			const auto key = Trim(line.substr(0, equals));
 			const auto value = equals == std::string_view::npos ? std::string_view{} : Trim(line.substr(equals + 1));
 
-			if (SameText(key, "Mode") && (SameText(value, "fix") || SameText(value, "log"))) {
+			if (SameText(key, "Mode")) {
+				// Someone who edits this line is probably turning repairs off, so a typo does that too.
 				result.fix = SameText(value, "fix");
+				if (!result.fix && !SameText(value, "log"))
+					result.problems.emplace_back(line);
 			} else if (SameText(key, "MaxAttempts")) {
 				std::size_t number = 0;
 				const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), number);

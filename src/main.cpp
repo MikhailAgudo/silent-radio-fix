@@ -1,6 +1,6 @@
-// Silent Radio Fix 0.2.0
+// Silent Radio Fix 0.2.1
 // Finds every scene-based radio station, watches it, and writes down what it sees.
-// With Mode=fix in the INI it also restarts the listed stations when they are stuck.
+// It also restarts the listed stations when they are stuck, unless the INI says Mode=log.
 // Everything that changes the game is in Repair.cpp.
 
 #include "Policy.h"

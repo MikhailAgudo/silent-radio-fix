@@ -1,8 +1,8 @@
-# Silent Radio Fix 0.2.0
+# Silent Radio Fix 0.2.1
 
 An F4SE plugin for Fallout 4 1.11.240 that finds every scene-based radio station,
 vanilla or modded, and logs which ones have gone silent.
-It can also restart Classical Radio and Atomic Radio when they are stuck. Repairs are off until you turn them on.
+It also restarts Classical Radio and Atomic Radio when they are stuck. To only watch, set `Mode=log` in the INI.
 
 ## Needs
 
@@ -25,7 +25,7 @@ Start the game through F4SE.
 
 | Setting | Meaning |
 | --- | --- |
-| `Mode` | `log` only watches. `fix` also restarts stuck stations. |
+| `Mode` | `fix` restarts stuck stations and is the default. `log` only watches. |
 | `MaxAttempts` | How often one station may be restarted before it is left alone until the next load |
 | `Only` | The quest names of the stations that may be restarted. Empty means none. |
 
