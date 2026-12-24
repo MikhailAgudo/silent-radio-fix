@@ -1,7 +1,11 @@
-// Silent Radio Fix 0.1.1 - LOG ONLY.
+// Silent Radio Fix 0.2.0
 // Finds every scene-based radio station, watches it, and writes down what it sees.
-// This build never starts, stops or changes anything in the game.
+// With Mode=fix in the INI it also restarts the listed stations when they are stuck.
+// Everything that changes the game is in Repair.cpp.
 
+#include "Policy.h"
+#include "Repair.h"
+#include "Settings.h"
 #include "Tracker.h"
 
 namespace
@@ -9,6 +13,7 @@ namespace
 	using Clock = std::chrono::steady_clock;
 	using SilentRadioFix::Verdict;
 
+	constexpr auto   kSettingsPath = "Data/F4SE/Plugins/SilentRadioFix.ini";
 	constexpr auto   kSamplePeriod = 2s;
 	constexpr double kMaxStep = 5.0;            // a pause or load screen never counts as more than this
 	constexpr double kSummaryEvery = 10.0 * 60.0;
@@ -28,12 +33,17 @@ namespace
 		RE::TESQuest*             quest{ nullptr };
 		std::vector<TrackedScene> scenes;
 		SilentRadioFix::Station   state;
+		SilentRadioFix::Repair    repair;
+		std::uint32_t             repairScene{ 0 };
+		bool                      mayRepair{ false };
 		std::string               label;
 		std::optional<float>      frequency;
 		Verdict                   reported{ Verdict::kOff };
 	};
 
+	SilentRadioFix::Settings    g_settings;
 	std::vector<TrackedStation> g_stations;
+	std::atomic_uint32_t        g_session{ 0 };  // changes with every load, so late commands can be dropped
 	std::atomic_bool            g_sessionActive{ false };
 	std::atomic_bool            g_needCensus{ false };
 	std::atomic_bool            g_taskPending{ false };
@@ -239,6 +249,7 @@ namespace
 				auto& added = g_stations.emplace_back();
 				added.quest = quest;
 				added.label = DescribeQuest(*quest);
+				added.mayRepair = SilentRadioFix::MayRepair(g_settings, std::string_view(quest->formEditorID.c_str(), quest->formEditorID.size()));
 			}
 			auto& station = g_stations[it->second];
 			if (!station.frequency)
@@ -276,8 +287,8 @@ namespace
 			case Verdict::kStuck:
 				{
 					REX::WARN("STUCK    {} - tuned in and marked as playing, but nothing has run or moved for {:.0f}s", name, a_station.state.StillFor());
-					if (const auto target = a_station.state.RestartCandidate(a_scenes)) {
-						REX::WARN("         would stop and restart scene {:08X}. To try it by hand, type in the console: StopScene {:08X}", *target, *target);
+					if (const auto target = a_station.state.RestartCandidate(a_scenes); target && !a_station.mayRepair) {
+						REX::WARN("         not repaired automatically (scene {:08X}). To try it by hand, type in the console: StopScene {:08X}", *target, *target);
 						REX::WARN("         then close the console for a few seconds and type: StartScene {:08X}", *target);
 					}
 					break;
@@ -287,8 +298,8 @@ namespace
 					const auto target = a_station.state.RestartCandidate(a_scenes);
 					REX::WARN("SILENT   {} - quest running, nothing playing for {:.0f}s ({})", name, a_station.state.QuietFor(),
 						a_station.state.WasHeard() ? "was playing earlier this session" : "not heard since this save loaded");
-					if (target)
-						REX::WARN("         would restart scene {:08X}. To try it by hand, type in the console: StartScene {:08X}", *target, *target);
+					if (target && !a_station.mayRepair)
+						REX::WARN("         not repaired automatically (scene {:08X}). To try it by hand, type in the console: StartScene {:08X}", *target, *target);
 					break;
 				}
 			case Verdict::kFrozen:
@@ -306,6 +317,60 @@ namespace
 		}
 		for (const auto& scene : a_station.scenes)
 			if (a_verdict != Verdict::kOff && (a_station.scenes.size() <= 6 || IsActive(*scene.form)))
+				LogScene(scene);
+	}
+
+	void RepairStation(TrackedStation& a_station, const std::vector<SilentRadioFix::SceneState>& a_scenes, Verdict a_verdict, double a_step)
+	{
+		using SilentRadioFix::RepairAction;
+		using SilentRadioFix::RepairEvent;
+
+		SilentRadioFix::RepairInput input{ .verdict = a_verdict, .tuned = a_station.state.IsTuned(), .mayStop = true };
+		for (const auto& scene : a_scenes) {
+			input.active = input.active || scene.active;
+			input.actionRunning = input.actionRunning || (scene.active && scene.actionRunning);
+		}
+		for (const auto& scene : a_station.scenes)
+			if (IsActive(*scene.form) && HasFlag(*scene.form, RE::BGSScene::FLAG::kStopQuestOnEnd))
+				input.mayStop = false;
+		input.mayBegin = std::ranges::none_of(g_stations, [&](const auto& a_other) { return &a_other != &a_station && a_other.repair.IsBusy(); });
+
+		const auto out = a_station.repair.Update(input, a_step, { .maxAttempts = g_settings.maxAttempts });
+		const auto name = DescribeStation(a_station);
+		const auto attempt = a_station.repair.Attempts();
+
+		if (out.event == RepairEvent::kBegan) {
+			a_station.repairScene = a_station.state.RestartCandidate(a_scenes).value_or(0);
+			REX::INFO("REPAIR   {} - attempt {} of {} on scene {:08X}", name, attempt, g_settings.maxAttempts, a_station.repairScene);
+		}
+
+		const auto stillValid = [session = g_session.load()]() { return g_sessionActive && g_session == session; };
+		if (out.action == RepairAction::kStop)
+			SilentRadioFix::SceneCommands::Stop(a_station.repairScene, stillValid);
+		else if (out.action == RepairAction::kStart)
+			SilentRadioFix::SceneCommands::Start(a_station.repairScene, stillValid);
+
+		switch (out.event) {
+			case RepairEvent::kWorked:
+				REX::INFO("REPAIRED {} - {}", name, input.actionRunning ? "playing again" : "started again, but you are no longer tuned in");
+				break;
+			case RepairEvent::kFailed:
+				REX::WARN("REPAIR   {} - attempt {} did not work; it will be tried again later", name, attempt);
+				break;
+			case RepairEvent::kGaveUp:
+				REX::WARN("REPAIR   {} - attempt {} did not work; leaving it alone until the next load", name, attempt);
+				break;
+			case RepairEvent::kRefused:
+				REX::WARN("REPAIR   {} - not touched, because stopping this scene would also stop its quest", name);
+				break;
+			case RepairEvent::kQuestStopped:
+				REX::WARN("REPAIR   {} - its quest stopped during the repair; leaving it alone until the next load", name);
+				break;
+			default:
+				return;
+		}
+		for (const auto& scene : a_station.scenes)
+			if (scene.form->GetFormID() == a_station.repairScene || IsActive(*scene.form))
 				LogScene(scene);
 	}
 
@@ -397,7 +462,7 @@ namespace
 				REX::INFO("  {:<8} {}", SilentRadioFix::ToString(station.state.GetVerdict()), DescribeStation(station));
 	}
 
-	// Runs on the game's main thread.
+	// Runs in the game's own update queue. The logs show that its thread varies.
 	void Sample()
 	{
 		const auto now = Clock::now();
@@ -433,13 +498,14 @@ namespace
 			const auto verdict = station.state.Update(running, isTuned, scenes, step);
 
 			// Only log changes. Short gaps between tracks are normal and would only fill the log.
-			if (verdict == Verdict::kGap || verdict == station.reported)
-				continue;
-			station.reported = verdict;
+			if (verdict != Verdict::kGap && verdict != station.reported) {
+				station.reported = verdict;
+				recheckFrequencies = recheckFrequencies || verdict != Verdict::kOff;
+				LogVerdict(station, scenes, verdict);
+			}
 
-			recheckFrequencies = recheckFrequencies || verdict != Verdict::kOff;
-
-			LogVerdict(station, scenes, verdict);
+			if (station.mayRepair)
+				RepairStation(station, scenes, verdict, step);
 		}
 		if (recheckFrequencies)
 			LogSharedFrequencies();
@@ -472,15 +538,37 @@ namespace
 		});
 	}
 
+	void LoadSettings()
+	{
+		std::ifstream file(kSettingsPath);
+		if (!file)
+			REX::WARN("{} not found; using the defaults", kSettingsPath);
+		g_settings = SilentRadioFix::ReadSettings(file);
+		for (const auto& line : g_settings.problems)
+			REX::WARN("setting not understood and ignored: {}", line);
+
+		if (!g_settings.fix) {
+			REX::INFO("Mode=log: stations are watched and never changed");
+			return;
+		}
+		std::string names;
+		for (const auto& name : g_settings.only)
+			names += (names.empty() ? "" : ", ") + name;
+		REX::INFO("Mode=fix: stuck stations are restarted, up to {} times each. Allowed: {}", g_settings.maxAttempts, names.empty() ? "none" : names);
+		SilentRadioFix::SceneCommands::Prepare();
+	}
+
 	void OnMessage(F4SE::MessagingInterface::Message* a_message)
 	{
 		switch (a_message->type) {
 			case F4SE::MessagingInterface::kPreLoadGame:
 				g_sessionActive = false;
+				++g_session;
 				break;
 			case F4SE::MessagingInterface::kPostLoadGame:
 			case F4SE::MessagingInterface::kNewGame:
 				REX::INFO("==== save loaded or new game started ====");
+				++g_session;
 				g_needCensus = true;
 				g_sessionActive = true;
 				StartTimer();
@@ -494,7 +582,7 @@ namespace
 F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 {
 	F4SE::Init(a_f4se, F4SE::InitInfo{ .logRotate = 3 });
-	REX::INFO("LOG ONLY build: this plugin watches radio stations and never changes them");
+	LoadSettings();
 
 	const auto* messaging = F4SE::GetMessagingInterface();
 	if (!messaging || !F4SE::GetTaskInterface() || !messaging->RegisterListener(OnMessage)) {

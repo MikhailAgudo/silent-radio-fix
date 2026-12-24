@@ -20,7 +20,13 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Run the logic tests
-        run: g++ -std=c++20 -Wall -Wextra tests/tracker_test.cpp -o tracker_test && ./tracker_test
+        run: |
+          for name in tracker policy settings; do
+            g++ -std=c++20 -Wall -Wextra "tests/${name}_test.cpp" -o "${name}_test"
+          done
+          ./tracker_test
+          ./policy_test
+          ./settings_test mod/F4SE/Plugins/SilentRadioFix.ini
 
   build:
     runs-on: windows-latest
@@ -55,7 +61,8 @@ jobs:
             echo "::error::The build finished but SilentRadioFix.dll was not found"
             exit 1
           fi
-          mkdir -p package/F4SE/Plugins
+          mkdir -p package
+          cp -r mod/. package/
           cp "$dll" package/F4SE/Plugins/
           pdb="${dll%.dll}.pdb"
           if [ -f "$pdb" ]; then cp "$pdb" package/F4SE/Plugins/; fi

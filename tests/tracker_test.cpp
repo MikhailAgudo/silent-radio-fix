@@ -1,10 +1,7 @@
 #include "../src/Tracker.h"
-#include <cstdio>
-#include <cstdlib>
+#include "check.h"
 
 using namespace SilentRadioFix;
-static int failures = 0;
-#define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); ++failures; } } while (0)
 
 int main()
 {
@@ -45,7 +42,7 @@ int main()
 		Verdict v{}; for (int i = 0; i < 300; ++i) v = s.Update(true, false, stuck, dt);
 		CHECK(v == Verdict::kAlive);  // untuned stations may stall without being broken
 		int n = 0; while (s.Update(true, true, stuck, dt) != Verdict::kStuck) ++n;
-		CHECK(n == 4);  // the first sample only starts the count
+		CHECK(n == 6);  // the first sample only starts the count
 		CHECK(s.RestartCandidate(stuck) == 0x31C1Bu);
 		CHECK(s.Update(true, true, Scenes{ { 0x31C1B, true, 0, true, true } }, dt) == Verdict::kAlive);
 	}
@@ -55,6 +52,11 @@ int main()
 		Verdict v{}; for (int i = 0; i < 7; ++i) v = s.Update(true, true, stuck, 1.999);
 		CHECK(v == Verdict::kStuck);
 	}
+	{  // Atomic Radio after a restart by hand: 6 seconds at phase 0 with nothing running, then playing
+		Station s; s.Update(true, true, Scenes{ { 0x1A000801, false, 0, true } }, dt); bool ok = true;
+		for (int i = 0; i < 4; ++i) ok &= s.Update(true, true, Scenes{ { 0x1A000801, true, 0, true, false } }, dt) == Verdict::kAlive;
+		CHECK(ok);
+	}
 	{  // tuned and playing one long track: an action is running, so never stuck
 		Station s; bool ok = true;
 		for (int i = 0; i < 900; ++i) ok &= s.Update(true, true, Scenes{ { 1, true, 4, true, true } }, dt) == Verdict::kAlive;
@@ -62,7 +64,7 @@ int main()
 	}
 	{  // tuned with brief breaks between actions: not stuck
 		Station s; bool ok = true;
-		for (int i = 0; i < 900; ++i) ok &= s.Update(true, true, Scenes{ { 1, true, std::uint32_t(i / 10), true, i % 10 > 2 } }, dt) == Verdict::kAlive;
+		for (int i = 0; i < 900; ++i) ok &= s.Update(true, true, Scenes{ { 1, true, std::uint32_t(i / 10), true, i % 10 > 4 } }, dt) == Verdict::kAlive;
 		CHECK(ok);
 	}
 	{  // skipping while nobody listens is forgotten on tuning in
@@ -110,6 +112,5 @@ int main()
 		CHECK(SharedFrequencies({ 91.0f, 91.1f }).empty());
 		CHECK((SharedFrequencies({ 91.0f, 98.0f, std::nullopt, 91.0f, 98.0f, 91.001f }) == Groups{ { 0, 3, 5 }, { 1, 4 } }));
 	}
-	std::printf(failures ? "%d check(s) failed\n" : "all tracker checks passed\n", failures);
-	return failures ? EXIT_FAILURE : EXIT_SUCCESS;
+	return Report("tracker");
 }

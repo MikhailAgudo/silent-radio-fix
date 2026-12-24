@@ -16,7 +16,7 @@ namespace SilentRadioFix
 	struct Limits
 	{
 		double      quietGrace = 60.0;          // seconds of "nothing playing" before a station counts as silent
-		double      stuckAfter = 7.0;           // seconds a tuned station may sit still with no action running (about 4 samples)
+		double      stuckAfter = 11.0;          // seconds a tuned station may sit still with no action running; a restart can take 6
 		double      frozenAfter = 45.0 * 60.0;  // seconds on one track before it looks stuck (radio shows can be long)
 		double      raceWindow = 60.0;          // seconds looked at when checking for track-skipping
 		std::size_t raceChanges = 20;           // changes inside that window that count as racing

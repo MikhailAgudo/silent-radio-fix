@@ -1,8 +1,8 @@
-# Silent Radio Fix 0.1.1 (log only)
+# Silent Radio Fix 0.2.0
 
 An F4SE plugin for Fallout 4 1.11.240 that finds every scene-based radio station,
 vanilla or modded, and logs which ones have gone silent.
-This version only watches. It never starts, stops or changes a station.
+It can also restart Classical Radio and Atomic Radio when they are stuck. Repairs are off until you turn them on.
 
 ## Needs
 
@@ -19,6 +19,19 @@ Push to `main` or open a pull request. GitHub Actions runs the logic tests, buil
 Install the downloaded zip with your mod manager, or copy its `F4SE` folder into `Fallout 4\Data`.
 Start the game through F4SE.
 
+## Settings
+
+`Data\F4SE\Plugins\SilentRadioFix.ini`, read when the game starts.
+
+| Setting | Meaning |
+| --- | --- |
+| `Mode` | `log` only watches. `fix` also restarts stuck stations. |
+| `MaxAttempts` | How often one station may be restarted before it is left alone until the next load |
+| `Only` | The quest names of the stations that may be restarted. Empty means none. |
+
+A repair starts only while you are tuned to the station. It sends `StopScene` and then `StartScene`,
+the same commands you can type in the console. Nothing is stored in the save by the plugin itself.
+
 ## Log
 
 `Documents\My Games\Fallout4\F4SE\SilentRadioFix.log` (older sessions are kept as `.1.log` to `.3.log`)
@@ -26,7 +39,7 @@ Start the game through F4SE.
 | Word | Meaning |
 | --- | --- |
 | ALIVE | Playing normally |
-| STUCK | You are tuned in and it is marked as playing, but nothing has run or moved for about 8 seconds |
+| STUCK | You are tuned in and it is marked as playing, but nothing has run or moved for about 12 seconds |
 | SILENT | It was heard earlier or you are tuned in, but nothing has been active for 60 seconds |
 | IDLE | Nothing is active and it has not been heard since the save loaded; it may be waiting for its cue |
 | RACING? | Skipping through tracks far too fast; this seems normal when nobody is listening |
@@ -36,6 +49,8 @@ Start the game through F4SE.
 | STILL ON | The same station 10 seconds later, to show whether its sound values moved |
 | NOW | What the tuned station is doing, logged whenever it changes |
 | LEFT | You tuned away or switched the radio off, and how long the plugin had watched that station |
+| REPAIR, REPAIRED | A restart was started, failed or worked |
+| COMMAND | The exact command sent to the game |
 | SHARED | Two or more running stations use the same frequency, which can break playback |
 
 Under each active scene, a `radio action` line gives the raw `soundID`, `soundDone` and `failTimer` for the current phase.
@@ -44,7 +59,10 @@ Time spent paused does not count, and that includes time with the Pip-Boy open.
 
 ## Test the logic without the game
 
-`g++ -std=c++20 tests/tracker_test.cpp -o tracker_test && ./tracker_test`
+```bash
+for name in tracker policy settings; do g++ -std=c++20 "tests/${name}_test.cpp" -o "${name}_test"; done
+./tracker_test && ./policy_test && ./settings_test mod/F4SE/Plugins/SilentRadioFix.ini
+```
 
 ## License
 
