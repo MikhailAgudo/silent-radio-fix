@@ -3,13 +3,15 @@
 // Pure decision logic. No game types in here, so it can be tested without Fallout 4.
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <optional>
 #include <string_view>
 #include <vector>
 
-namespace Watchdog
+namespace SilentRadioFix
 {
 	struct Limits
 	{
@@ -46,6 +48,30 @@ namespace Watchdog
 				return "RACING?";
 		}
 		return "?";
+	}
+
+	[[nodiscard]] inline bool SameFrequency(float a_left, float a_right) noexcept
+	{
+		return std::abs(a_left - a_right) < 0.005f;
+	}
+
+	// Groups the positions of stations that share a frequency. Stations without one are skipped.
+	[[nodiscard]] inline std::vector<std::vector<std::size_t>> SharedFrequencies(const std::vector<std::optional<float>>& a_frequencies)
+	{
+		std::vector<std::vector<std::size_t>> groups;
+		for (std::size_t i = 0; i < a_frequencies.size(); ++i) {
+			if (!a_frequencies[i])
+				continue;
+			const auto match = std::ranges::find_if(groups, [&](const auto& a_group) {
+				return SameFrequency(*a_frequencies[a_group.front()], *a_frequencies[i]);
+			});
+			if (match != groups.end())
+				match->push_back(i);
+			else
+				groups.push_back({ i });
+		}
+		std::erase_if(groups, [](const auto& a_group) { return a_group.size() < 2; });
+		return groups;
 	}
 
 	struct SceneState

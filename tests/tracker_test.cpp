@@ -2,7 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-using namespace Watchdog;
+using namespace SilentRadioFix;
 static int failures = 0;
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); ++failures; } } while (0)
 
@@ -64,6 +64,13 @@ int main()
 		CHECK(s.GetVerdict() == Verdict::kSilent);
 		CHECK(s.Update(false, Scenes{ { 1 } }, dt) == Verdict::kOff);
 		CHECK(s.Update(true, Scenes{ { 1 } }, dt) == Verdict::kGap);
+	}
+	{  // shared frequencies: grouped by station, unknown ones never match each other
+		using Groups = std::vector<std::vector<std::size_t>>;
+		CHECK(SharedFrequencies({}).empty());
+		CHECK(SharedFrequencies({ 91.0f, 98.0f, std::nullopt, std::nullopt }).empty());
+		CHECK(SharedFrequencies({ 91.0f, 91.1f }).empty());
+		CHECK((SharedFrequencies({ 91.0f, 98.0f, std::nullopt, 91.0f, 98.0f, 91.001f }) == Groups{ { 0, 3, 5 }, { 1, 4 } }));
 	}
 	std::printf(failures ? "%d check(s) failed\n" : "all tracker checks passed\n", failures);
 	return failures ? EXIT_FAILURE : EXIT_SUCCESS;

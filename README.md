@@ -1,4 +1,4 @@
-# RadioWatchdog 0.1 (log only)
+# Silent Radio Fix 0.1 (log only)
 
 An F4SE plugin for Fallout 4 1.11.240 that finds every scene-based radio station,
 vanilla or modded, and logs which ones have gone silent.
@@ -12,7 +12,7 @@ This version only watches. It never starts, stops or changes a station.
 
 ## Build
 
-Push to `main`. GitHub Actions builds the DLL and attaches it to the run as `RadioWatchdog`.
+Push to `main` or open a pull request. GitHub Actions runs the logic tests, builds the DLL and attaches it to the run as `SilentRadioFix`.
 
 ## Install
 
@@ -21,7 +21,7 @@ Start the game through F4SE.
 
 ## Log
 
-`Documents\My Games\Fallout4\F4SE\RadioWatchdog.log` (older sessions are kept as `.1.log` to `.3.log`)
+`Documents\My Games\Fallout4\F4SE\SilentRadioFix.log` (older sessions are kept as `.1.log` to `.3.log`)
 
 | Word | Meaning |
 | --- | --- |
@@ -31,6 +31,10 @@ Start the game through F4SE.
 | FROZEN? | On the same track for 45 minutes |
 | OFF | Switched off by the game or the story; left alone |
 | TUNED | The station your Pip-Boy is set to |
+| STILL ON | The same station 10 seconds later, to show whether its sound values moved |
+| SHARED | Two or more running stations use the same frequency, which can break playback |
+
+Under each scene, a `radio action` line gives its raw `soundID`, `soundDone` and `failTimer`.
 
 Time spent paused does not count.
 
