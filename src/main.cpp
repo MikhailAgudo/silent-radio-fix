@@ -1,4 +1,4 @@
-// Silent Radio Fix 0.3.0
+// Silent Radio Fix 0.3.1
 // Finds every scene-based radio station, watches it, and writes down what it sees.
 // It also restarts the station you are tuned to when it is stuck, unless the INI says Mode=log.
 // Everything that changes the game is in Repair.cpp.
@@ -40,7 +40,7 @@ namespace
 		bool                      alwaysOn{ false };
 		std::string               label;
 		std::optional<float>      frequency;
-		Verdict                   reported{ Verdict::kOff };
+		std::optional<Verdict>    reported;
 	};
 
 	SilentRadioFix::Settings    g_settings;
@@ -68,11 +68,16 @@ namespace
 		return (a_scene.niFlags.flags & static_cast<std::uint32_t>(RE::BGSScene::BOOL_BITS::kActive)) != 0;
 	}
 
+	[[nodiscard]] bool IsRunning(const RE::BGSSceneAction& a_action) noexcept
+	{
+		return SilentRadioFix::IsActionRunning(a_action.status.underlying());
+	}
+
 	[[nodiscard]] std::size_t CountRunning(const RE::BGSScene& a_scene) noexcept
 	{
 		std::size_t count = 0;
 		for (const auto* action : a_scene.actions)
-			count += action && action->status.get() == RE::BGSSceneAction::Status::kRunning;
+			count += action && IsRunning(*action);
 		return count;
 	}
 
@@ -181,11 +186,11 @@ namespace
 			if (!active || !action || !IsRadioAction(action))
 				continue;
 			const bool current = action->startPhase <= form.currentActivePhase && form.currentActivePhase <= action->endPhase;
-			if (!current && action->status.get() != RE::BGSSceneAction::Status::kRunning)
+			if (!current && !IsRunning(*action))
 				continue;
 			const auto* radio = static_cast<const RE::BGSSceneActionRadio*>(action);
-			REX::INFO("        radio action {} status={} phases={}-{} soundID={:08X} soundDone={} failTimer={:.1f}",
-				radio->uniqueID, static_cast<std::uint32_t>(radio->status.get()), radio->startPhase, radio->endPhase,
+			REX::INFO("        radio action {} status={} raw={:02X} phases={}-{} soundID={:08X} soundDone={} failTimer={:.1f}",
+				radio->uniqueID, SilentRadioFix::ActionStatus(radio->status.underlying()), radio->status.underlying(), radio->startPhase, radio->endPhase,
 				radio->soundID, radio->soundDone, radio->failTimer);
 		}
 	}
@@ -351,6 +356,10 @@ namespace
 				}
 			case Verdict::kSilent:
 				{
+					if (!a_station.state.IsTuned()) {
+						REX::INFO("SILENT   {} - went quiet with nobody listening", name);
+						break;
+					}
 					const auto target = a_station.state.RestartCandidate(a_scenes);
 					REX::WARN("SILENT   {} - quest running, nothing playing for {:.0f}s ({})", name, a_station.state.QuietFor(),
 						a_station.state.WasHeard() ? "was playing earlier this session" : "not heard since this save loaded");
@@ -365,15 +374,14 @@ namespace
 				REX::WARN("FROZEN?  {} - no track change for {:.0f} min", name, a_station.state.UnchangedFor() / 60.0);
 				break;
 			case Verdict::kRacing:
-				if (a_station.state.IsTuned())
-					REX::WARN("RACING?  {} - skipping through tracks while tuned in", name);
-				else
-					REX::INFO("RACING?  {} - skipping through tracks with nobody listening", name);
+				REX::WARN("RACING?  {} - skipping through tracks while tuned in", name);
 				break;
 			default:
 				REX::INFO("{:<8} {}", SilentRadioFix::ToString(a_verdict), name);
 				break;
 		}
+		if (!a_station.state.IsTuned())
+			return;
 		for (const auto& scene : a_station.scenes)
 			if (a_verdict != Verdict::kOff && (a_station.scenes.size() <= 6 || IsActive(*scene.form)))
 				LogScene(scene);
@@ -532,10 +540,19 @@ namespace
 
 	void LogSummary()
 	{
-		REX::INFO("---- summary after {:.0f} min of play ----", g_playedSeconds / 60.0);
+		std::map<Verdict, std::vector<const TrackedStation*>> groups;
 		for (const auto& station : g_stations)
-			if (station.frequency && station.state.GetVerdict() != Verdict::kOff)
-				REX::INFO("  {:<8} {}", SilentRadioFix::ToString(station.state.GetVerdict()), DescribeStation(station));
+			if (station.frequency)
+				groups[station.state.GetVerdict()].push_back(&station);
+
+		REX::INFO("---- summary after {:.0f} min of play ----", g_playedSeconds / 60.0);
+		for (const auto& [verdict, stations] : groups) {
+			REX::INFO("  {:<8} {}", SilentRadioFix::ToString(verdict), stations.size());
+			if (verdict == Verdict::kOff || verdict == Verdict::kAlive || verdict == Verdict::kIdle)
+				continue;
+			for (const auto* station : stations)
+				REX::INFO("           {}", DescribeStation(*station));
+		}
 	}
 
 	// Runs in the game's own update queue. The logs show that its thread varies.
@@ -566,13 +583,18 @@ namespace
 
 			const auto scenes = ReadScenes(station);
 			const bool isTuned = tuned > 0.0f && SilentRadioFix::SameFrequency(*station.frequency, tuned);
+			if (isTuned && !station.state.IsTuned())
+				station.reported = Verdict::kAlive;  // so anything wrong is written down again for the listener
 			const auto verdict = station.state.Update(running, isTuned, scenes, step);
 
-			// Only log changes. Short gaps between tracks are normal and would only fill the log.
+			// Only log changes. Short gaps between tracks are normal and would only fill the log, and
+			// the census has just shown the state every station starts in.
 			if (verdict != Verdict::kGap && verdict != station.reported) {
+				const bool first = !station.reported;
 				station.reported = verdict;
 				recheckFrequencies = recheckFrequencies || verdict != Verdict::kOff;
-				LogVerdict(station, scenes, verdict);
+				if (isTuned || !first)
+					LogVerdict(station, scenes, verdict);
 			}
 
 			if (station.mayRepair)
