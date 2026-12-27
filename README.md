@@ -1,4 +1,4 @@
-# Silent Radio Fix 0.3.1
+# Silent Radio Fix 0.3.2
 
 An F4SE plugin for Fallout 4 1.11.240 that finds every scene-based radio station,
 vanilla or modded, and restarts the one you are tuned to when it is stuck.
@@ -56,6 +56,8 @@ the same commands you can type in the console. Nothing is stored in the save by 
 | LEFT | You tuned away or switched the radio off, and how long the plugin had watched that station |
 | REPAIR, REPAIRED | A restart was started, failed or worked |
 | COMMAND | The exact command sent to the game |
+| GONE | The game removed these scenes, usually because the story shut the station down. They are not read any more |
+| MOVED | The game built these scenes again. They are still watched |
 | SHARED | Two or more running stations use the same frequency, which can break playback |
 
 Stations nobody is tuned to skip and stall in ways that are normal for them, so only going quiet, starting and

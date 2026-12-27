@@ -98,6 +98,24 @@ int main()
 		for (int i = 0; i < 1000; ++i) quiet &= Is(r.Update(stuck, dt), A::kNone, E::kNone);
 		CHECK(quiet);
 	}
+	{  // the game removes the scene in the middle: no command is sent for it, whichever step it was in
+		auto gone = stopped; gone.targetGone = true;
+		Repair stopping; stopping.Update(stuck, dt);
+		CHECK(Is(stopping.Update(gone, dt), A::kNone, E::kSceneGone)); CHECK(!stopping.IsBusy()); CHECK(!stopping.IsUnfinished());
+		Repair starting; starting.Update(stuck, dt); starting.Update(stopped, dt);
+		CHECK(Is(starting.Update(gone, dt), A::kNone, E::kSceneGone)); CHECK(!starting.IsBusy()); CHECK(!starting.IsUnfinished());
+	}
+	{  // it goes together with its quest: hands off for good
+		auto off = In(Verdict::kOff, false, false); off.targetGone = true; Repair r; r.Update(stuck, dt);
+		CHECK(Is(r.Update(off, dt), A::kNone, E::kQuestStopped)); CHECK(Is(r.Update(stuck, dt), A::kNone, E::kNone));
+	}
+	{  // it goes after an attempt that stopped it but failed: that attempt no longer counts as unfinished
+		Repair r; r.Update(stuck, dt); while (r.IsBusy()) r.Update(stopped, dt);
+		CHECK(r.IsUnfinished());
+		auto gone = In(Verdict::kSilent, false, false); gone.targetGone = true;
+		bool quiet = true; for (int i = 0; i < 1000; ++i) quiet &= Is(r.Update(gone, dt), A::kNone, E::kNone);
+		CHECK(quiet); CHECK(!r.IsUnfinished());
+	}
 	{  // a scene that would take its quest down with it is refused, once
 		auto risky = stuck; risky.mayStop = false; Repair r;
 		CHECK(Is(r.Update(risky, dt), A::kNone, E::kRefused));

@@ -34,13 +34,15 @@ namespace SilentRadioFix
 		kFailed,
 		kGaveUp,       // that was the last attempt
 		kRefused,      // stopping this scene would also stop its quest; never touched
-		kQuestStopped  // the quest went off during the repair; never touched again
+		kQuestStopped, // the quest went off during the repair; never touched again
+		kSceneGone     // the game removed the scene during the repair
 	};
 
 	struct RepairInput
 	{
 		Verdict verdict{ Verdict::kOff };
 		bool    tuned{ false };
+		bool    targetGone{ false };    // the scene being repaired no longer exists
 		bool    targetActive{ false };  // the scene being repaired is active
 		bool    successor{ false };     // a scene that was not active when the repair began is active now
 		bool    playing{ false };       // an action is running in any active scene of the station
@@ -64,12 +66,21 @@ namespace SilentRadioFix
 			sinceAttempt += a_dt;
 			inStep += a_dt;
 
-			if (step == Step::kNone)
-				return TryBegin(a_in, a_rules);
+			if (step == Step::kNone) {
+				if (!a_in.targetGone)
+					return TryBegin(a_in, a_rules);
+				unfinished = false;  // the next sample picks another scene, if there is one
+				return {};
+			}
 
 			if (a_in.verdict == Verdict::kOff) {
 				leaveAlone = true;
 				return Finish(RepairEvent::kQuestStopped);
+			}
+
+			if (a_in.targetGone) {
+				unfinished = false;
+				return Finish(RepairEvent::kSceneGone);
 			}
 
 			// Nobody hears an untuned station, so there "active" is all that can be asked for.
