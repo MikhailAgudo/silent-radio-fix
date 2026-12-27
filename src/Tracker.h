@@ -16,7 +16,8 @@ namespace SilentRadioFix
 	struct Limits
 	{
 		double      quietGrace = 60.0;          // seconds of "nothing playing" before a station counts as silent
-		double      stuckAfter = 11.0;          // seconds a tuned station may sit still with no action running; a restart can take 6
+		double      stuckAfter = 11.0;          // seconds a station may sit still with no action running after tuning in; a restart can take 6
+		double      stuckAfterPlaying = 30.0;   // the same for a station that has played since tuning in; the logs show a break of 10
 		double      frozenAfter = 45.0 * 60.0;  // seconds on one track before it looks stuck (radio shows can be long)
 		double      raceWindow = 60.0;          // seconds looked at when checking for track-skipping
 		std::size_t raceChanges = 20;           // changes inside that window that count as racing
@@ -30,8 +31,8 @@ namespace SilentRadioFix
 		kIdle,    // nothing active, and neither heard since the load nor tuned to: may be waiting for its cue
 		kSilent,  // nothing active for longer than the grace period, on a station that was heard or is tuned to
 		kStuck,   // tuned to and marked active, but no action is running and the scene does not move
-		kFrozen,  // active, but has not moved on for a very long time
-		kRacing   // active, but skipping through tracks far too fast
+		kFrozen,  // tuned to and active, but has not moved on for a very long time
+		kRacing   // tuned to and active, but skipping through tracks far too fast
 	};
 
 	[[nodiscard]] constexpr std::string_view ToString(Verdict a_verdict) noexcept
@@ -55,6 +56,18 @@ namespace SilentRadioFix
 				return "RACING?";
 		}
 		return "?";
+	}
+
+	// The game keeps other bits in the same byte as an action's status. The logs show playing songs
+	// with a status of 0x95 or 0x9D, so only the lowest two bits count: 0 stopped, 1 running, 2 complete.
+	[[nodiscard]] constexpr std::uint8_t ActionStatus(std::uint8_t a_raw) noexcept
+	{
+		return static_cast<std::uint8_t>(a_raw & 0x3);
+	}
+
+	[[nodiscard]] constexpr bool IsActionRunning(std::uint8_t a_raw) noexcept
+	{
+		return ActionStatus(a_raw) == 1;
 	}
 
 	[[nodiscard]] inline bool SameFrequency(float a_left, float a_right) noexcept
@@ -137,8 +150,13 @@ namespace SilentRadioFix
 			const bool justTuned = a_tuned != tuned;
 			if (justTuned) {
 				tuned = a_tuned;
+				tunedFor = 0.0;
 				stillFor = 0.0;
+				unchangedFor = 0.0;
+				played = false;
 				changes.clear();
+			} else {
+				tunedFor += a_dt;
 			}
 
 			if (!a_questRunning) {
@@ -164,12 +182,14 @@ namespace SilentRadioFix
 				unchangedFor = 0.0;
 				stillFor = 0.0;
 				quietFor += a_dt;
-				if (quietFor < a_limits.quietGrace)
+				// The game may start a station by itself when the player tunes in, so give it a moment.
+				if (quietFor < a_limits.quietGrace || (tuned && tunedFor < a_limits.stuckAfter))
 					return verdict = Verdict::kGap;
 				return verdict = lastActive || tuned ? Verdict::kSilent : Verdict::kIdle;
 			}
 
 			quietFor = 0.0;
+			played = played || (tuned && actionRunning);
 			stillFor = tuned && !justTuned && !actionRunning && now == signature ? stillFor + a_dt : 0.0;
 			if (now != signature) {
 				if (!signature.empty())
@@ -183,7 +203,10 @@ namespace SilentRadioFix
 			while (!changes.empty() && clock - changes.front() > a_limits.raceWindow)
 				changes.pop_front();
 
-			if (stillFor >= a_limits.stuckAfter)
+			if (!tuned)
+				return verdict = Verdict::kAlive;
+
+			if (stillFor >= (played ? a_limits.stuckAfterPlaying : a_limits.stuckAfter))
 				return verdict = Verdict::kStuck;
 
 			// Once racing, stay racing until it clearly calms down, so the log does not flicker.
@@ -240,7 +263,9 @@ namespace SilentRadioFix
 		double                       quietFor{ 0.0 };
 		double                       unchangedFor{ 0.0 };
 		double                       stillFor{ 0.0 };
+		double                       tunedFor{ 0.0 };
 		bool                         tuned{ false };
+		bool                         played{ false };  // an action has run since tuning in
 		std::deque<double>           changes;
 		std::vector<std::uint64_t>   signature;
 		std::optional<std::uint32_t> lastActive;

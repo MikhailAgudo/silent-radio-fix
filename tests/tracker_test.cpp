@@ -35,7 +35,9 @@ int main()
 		Station s; const Scenes dead{ { 5, false, 0, false } };
 		Verdict v{}; for (int i = 0; i < 300; ++i) v = s.Update(true, false, dead, dt);
 		CHECK(v == Verdict::kIdle); CHECK(!s.WasHeard());
-		CHECK(s.Update(true, true, dead, dt) == Verdict::kSilent);
+		int n = 0; while (s.Update(true, true, dead, dt) != Verdict::kSilent) ++n;
+		CHECK(n == 6);  // on tuning in, the game gets a moment to start it by itself
+		CHECK(s.QuietFor() > 600.0);
 		CHECK(s.Update(true, false, dead, dt) == Verdict::kIdle);
 	}
 	{  // stuck, as logged for Classical Radio: active at phase 22, no action running
@@ -68,10 +70,36 @@ int main()
 		for (int i = 0; i < 900; ++i) ok &= s.Update(true, true, Scenes{ { 1, true, std::uint32_t(i / 10), true, i % 10 > 4 } }, dt) == Verdict::kAlive;
 		CHECK(ok);
 	}
-	{  // skipping while nobody listens is forgotten on tuning in
-		Station s; Verdict v{}; std::uint32_t p = 0;
-		for (int i = 0; i < 40; ++i) v = s.Update(true, false, Scenes{ { 1, true, ++p, true } }, dt);
-		CHECK(v == Verdict::kRacing);
+	{  // the raw status bytes from the logs; every one that was sounding has 1 in its lowest two bits
+		for (const int raw : { 0x01, 0x95, 0x9D }) CHECK(IsActionRunning(std::uint8_t(raw)));
+		for (const int raw : { 0x00, 0x02, 0x04, 0x0A, 0x18, 0x22, 0x64, 0x9C, 0xE0, 0xF6 }) CHECK(!IsActionRunning(std::uint8_t(raw)));
+	}
+	{  // Diamond City Radio, 26 December: a song with status 0x95 was cut off after 12 seconds
+		Station s; s.Update(true, true, Scenes{ { 0x304F0, true, 24, true, IsActionRunning(0x01) } }, dt); bool ok = true;
+		for (int i = 0; i < 90; ++i) ok &= s.Update(true, true, Scenes{ { 0x144F6A, true, 8, true, IsActionRunning(0x95) } }, dt) == Verdict::kAlive;
+		CHECK(ok);
+	}
+	{  // a station that has played since tuning in may pause for longer, but not forever
+		Station s; const Scenes still{ { 0x87768, true, 41, true, false } };
+		s.Update(true, true, Scenes{ { 0x87768, true, 40, true, true } }, dt);
+		s.Update(true, true, Scenes{ { 0x87768, true, 40, true, true } }, dt);
+		int n = 0; while (s.Update(true, true, still, dt) != Verdict::kStuck) ++n;
+		CHECK(n == 15);
+		s.Update(true, false, still, dt);  // tuning away and back starts over with the short limit
+		n = 0; while (s.Update(true, true, still, dt) != Verdict::kStuck) ++n;
+		CHECK(n == 6);
+	}
+	{  // the game starts a quiet station by itself a few seconds after tuning in: never called silent
+		Station s; const Scenes dead{ { 1, false, 0, true } };
+		for (int i = 0; i < 300; ++i) s.Update(true, false, dead, dt);
+		bool ok = true; for (int i = 0; i < 5; ++i) ok &= s.Update(true, true, dead, dt) == Verdict::kGap;
+		CHECK(ok); CHECK(s.Update(true, true, Scenes{ { 1, true, 0, true, true } }, dt) == Verdict::kAlive);
+	}
+	{  // skipping or sitting still while nobody listens is normal, and forgotten on tuning in
+		Station s; bool ok = true; std::uint32_t p = 0;
+		for (int i = 0; i < 40; ++i) ok &= s.Update(true, false, Scenes{ { 1, true, ++p, true } }, dt) == Verdict::kAlive;
+		for (int i = 0; i < 1800; ++i) ok &= s.Update(true, false, Scenes{ { 1, true, p, true } }, dt) == Verdict::kAlive;
+		CHECK(ok);
 		CHECK(s.Update(true, true, Scenes{ { 1, true, p, true, true } }, dt) == Verdict::kAlive);
 	}
 	{  // tuned to a station that is inactive when the save loads
@@ -82,22 +110,22 @@ int main()
 	}
 	{  // racing: a new track about every second, then it recovers without flicker
 		Station s; Verdict v{}; std::uint32_t p = 0;
-		for (int i = 0; i < 40; ++i) v = s.Update(true, false, Scenes{ { 1, true, p += 2, true } }, dt);
+		for (int i = 0; i < 40; ++i) v = s.Update(true, true, Scenes{ { 1, true, p += 2, true, true } }, dt);
 		CHECK(v == Verdict::kRacing);
 		int flips = 0; Verdict last = v;
-		for (int i = 0; i < 60; ++i) { v = s.Update(true, false, Scenes{ { 1, true, p, true } }, dt); flips += v != last; last = v; }
+		for (int i = 0; i < 60; ++i) { v = s.Update(true, true, Scenes{ { 1, true, p, true, true } }, dt); flips += v != last; last = v; }
 		CHECK(v == Verdict::kAlive); CHECK(flips == 1);
 	}
 	{  // short host lines every 5s must not count as racing
 		Station s; bool ok = true;
-		for (int i = 0; i < 900; ++i) ok &= s.Update(true, false, Scenes{ { 1, true, std::uint32_t(i * 2 / 5), true } }, dt) == Verdict::kAlive;
+		for (int i = 0; i < 900; ++i) ok &= s.Update(true, true, Scenes{ { 1, true, std::uint32_t(i * 2 / 5), true, true } }, dt) == Verdict::kAlive;
 		CHECK(ok);
 	}
 	{  // stuck on one track: fine at 40 min, flagged past 45
 		Station s; Verdict v{};
-		for (int i = 0; i < 1200; ++i) v = s.Update(true, false, Scenes{ { 1, true, 4, true } }, dt);
+		for (int i = 0; i < 1200; ++i) v = s.Update(true, true, Scenes{ { 1, true, 4, true, true } }, dt);
 		CHECK(v == Verdict::kAlive);
-		for (int i = 0; i < 200; ++i) v = s.Update(true, false, Scenes{ { 1, true, 4, true } }, dt);
+		for (int i = 0; i < 200; ++i) v = s.Update(true, true, Scenes{ { 1, true, 4, true, true } }, dt);
 		CHECK(v == Verdict::kFrozen);
 	}
 	{  // story shuts a station down after it was silent: goes back to off

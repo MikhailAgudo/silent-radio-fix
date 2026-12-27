@@ -1,4 +1,4 @@
-# Silent Radio Fix 0.3.0
+# Silent Radio Fix 0.3.1
 
 An F4SE plugin for Fallout 4 1.11.240 that finds every scene-based radio station,
 vanilla or modded, and restarts the one you are tuned to when it is stuck.
@@ -44,11 +44,11 @@ the same commands you can type in the console. Nothing is stored in the save by 
 | Word | Meaning |
 | --- | --- |
 | ALIVE | Playing normally |
-| STUCK | You are tuned in and it is marked as playing, but nothing has run or moved for about 12 seconds |
-| SILENT | It was heard earlier or you are tuned in, but nothing has been active for 60 seconds |
+| STUCK | You are tuned in and it is marked as playing, but nothing has run or moved for about 12 seconds, or 30 if it has played since you tuned in |
+| SILENT | It was heard earlier or you are tuned in, but nothing has been active for 60 seconds. After tuning in, the game gets about 12 seconds to start it first |
 | IDLE | Nothing is active and it has not been heard since the save loaded; it may be waiting for its cue |
-| RACING? | Skipping through tracks far too fast; this seems normal when nobody is listening |
-| FROZEN? | On the same track for 45 minutes |
+| RACING? | Skipping through tracks far too fast while you are tuned in |
+| FROZEN? | On the same track for 45 minutes while you are tuned in |
 | OFF | Switched off by the game or the story; left alone |
 | TUNED | The station your Pip-Boy is set to |
 | STILL ON | The same station 10 seconds later, to show whether its sound values moved |
@@ -58,7 +58,11 @@ the same commands you can type in the console. Nothing is stored in the save by 
 | COMMAND | The exact command sent to the game |
 | SHARED | Two or more running stations use the same frequency, which can break playback |
 
-Under each active scene, a `radio action` line gives the raw `soundID`, `soundDone` and `failTimer` for the current phase.
+Stations nobody is tuned to skip and stall in ways that are normal for them, so only going quiet, starting and
+being switched on or off is logged for those.
+
+Under each active scene, a `radio action` line gives the `soundID`, `soundDone` and `failTimer` for the current phase.
+`status` is 0 for stopped, 1 for running and 2 for complete. `raw` is the whole byte it was read from.
 
 Time spent paused does not count, and that includes time with the Pip-Boy open.
 
