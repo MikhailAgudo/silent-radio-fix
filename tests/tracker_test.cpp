@@ -134,6 +134,17 @@ int main()
 		CHECK(s.Update(false, false, Scenes{ { 1 } }, dt) == Verdict::kOff);
 		CHECK(s.Update(true, true, Scenes{ { 1 } }, dt) == Verdict::kGap);
 	}
+	{  // the game removes the scene that was playing: the rest carry on, and the missing one is never picked
+		Station s; s.Update(true, true, Scenes{ { 1, false, 0, false }, { 2, true, 3, false, true } }, dt);
+		const Scenes rest{ { 1, false, 0, false } };
+		CHECK(s.Update(true, true, rest, dt) == Verdict::kGap); CHECK(s.RestartCandidate(rest) == 1u);
+		CHECK(s.Update(true, true, Scenes{ { 1, true, 0, false, true } }, dt) == Verdict::kAlive);
+	}
+	{  // the only scene goes, as at the Nuclear Option detonator: off, with nothing left to restart
+		Station s; s.Update(true, true, Scenes{ { 0x31C1B, true, 15, true, true } }, dt); bool ok = true;
+		for (int i = 0; i < 300; ++i) ok &= s.Update(false, true, {}, dt) == Verdict::kOff;
+		CHECK(ok); CHECK(!s.RestartCandidate({}));
+	}
 	{  // while something is active, only that scene is restarted, and never ordinary dialogue
 		Station s; const Scenes stuck{ { 1, false, 0, true }, { 2, true, 5, false } };
 		s.Update(true, true, stuck, dt);

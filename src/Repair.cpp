@@ -5,9 +5,13 @@ namespace
 	// The UI queue runs where the game handles menus, the console included.
 	void Send(std::string_view a_command, std::uint32_t a_sceneID, std::function<bool()> a_stillValid)
 	{
-		F4SE::GetTaskInterface()->AddUITask([command = std::format("{} {:08X}", a_command, a_sceneID), stillValid = std::move(a_stillValid)]() {
+		F4SE::GetTaskInterface()->AddUITask([a_sceneID, command = std::format("{} {:08X}", a_command, a_sceneID), stillValid = std::move(a_stillValid)]() {
 			if (!stillValid()) {
 				REX::INFO("COMMAND  {} dropped, because another save is loading", command);
+				return;
+			}
+			if (!RE::TESForm::GetFormByID<RE::BGSScene>(a_sceneID)) {
+				REX::INFO("COMMAND  {} dropped, because the scene no longer exists", command);
 				return;
 			}
 			REX::INFO("COMMAND  {}", command);

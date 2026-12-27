@@ -136,6 +136,9 @@ namespace SilentRadioFix
 		bool          beginsWithQuest{ false };
 		bool          actionRunning{ false };
 		bool          radio{ true };  // broadcast by the radio, as opposed to ordinary dialogue in the same quest
+		bool          repeats{ false };
+		bool          stopsQuest{ false };  // its quest stops when it ends
+		std::uint32_t phases{ 0 };
 	};
 
 	class Station
